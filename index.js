@@ -13,6 +13,177 @@ function getCurrentTimeInTimezone(timezone = 'UTC') {
   }
 }
 
+const DAY_IN_MILLISECONDS = 24 * 60 * 60 * 1000;
+const PERIOD_UNITS = new Set(['day', 'month', 'year']);
+const WORKER_CACHE_TTL_MS = 30 * 1000;
+let configCache = { value: null, expiresAt: 0 };
+let subscriptionsCache = { value: null, expiresAt: 0 };
+
+function hasValidPeriod(periodValue, periodUnit) {
+  const value = Number(periodValue);
+  return Number.isInteger(value) && value > 0 && PERIOD_UNITS.has(periodUnit);
+}
+
+function escapeHtml(value) {
+  const entities = {
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  };
+  return String(value ?? '').replace(/[&<>"']/g, character => entities[character]);
+}
+
+function getDatePartsInTimezone(date, timezone = 'UTC') {
+  const dateObj = date instanceof Date ? date : new Date(date);
+  if (Number.isNaN(dateObj.getTime())) {
+    throw new Error('无效日期');
+  }
+
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    hour12: false,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(dateObj);
+  const get = type => {
+    const part = parts.find(item => item.type === type);
+    if (!part) {
+      throw new Error('无法解析时区日期');
+    }
+    return Number(part.value);
+  };
+
+  return { year: get('year'), month: get('month'), day: get('day') };
+}
+
+function getDateOnlyTimestampInTimezone(date, timezone = 'UTC') {
+  const { year, month, day } = getDatePartsInTimezone(date, timezone);
+  return Date.UTC(year, month - 1, day);
+}
+
+function getDaysDifferenceInTimezone(targetDate, baseDate, timezone = 'UTC') {
+  const target = getDateOnlyTimestampInTimezone(targetDate, timezone);
+  const base = getDateOnlyTimestampInTimezone(baseDate, timezone);
+  return Math.round((target - base) / DAY_IN_MILLISECONDS);
+}
+
+// 按公历日历规则加周期，并对月末/闰年进行日期截断。
+function addGregorianPeriod(date, periodValue, periodUnit) {
+  const dateObj = date instanceof Date ? new Date(date.getTime()) : new Date(date);
+  if (Number.isNaN(dateObj.getTime()) || !hasValidPeriod(periodValue, periodUnit)) {
+    return dateObj;
+  }
+
+  const value = Number(periodValue);
+  const year = dateObj.getUTCFullYear();
+  const month = dateObj.getUTCMonth();
+  const day = dateObj.getUTCDate();
+
+  if (periodUnit === 'day') {
+    return new Date(Date.UTC(year, month, day + value));
+  }
+
+  let targetYear = year;
+  let targetMonth = month;
+  if (periodUnit === 'month') {
+    const totalMonths = year * 12 + month + value;
+    targetYear = Math.floor(totalMonths / 12);
+    targetMonth = totalMonths % 12;
+  } else {
+    targetYear += value;
+  }
+
+  const maxDay = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(targetYear, targetMonth, Math.min(day, maxDay)));
+}
+
+function formatDateKey(year, month, day) {
+  return String(year).padStart(4, '0') + '-' +
+    String(month).padStart(2, '0') + '-' +
+    String(day).padStart(2, '0');
+}
+
+function parseDateKey(dateKey) {
+  const match = String(dateKey ?? '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) {
+    throw new Error('日期格式必须为 YYYY-MM-DD');
+  }
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() + 1 !== month || date.getUTCDate() !== day) {
+    throw new Error('日期无效');
+  }
+  return { year, month, day };
+}
+
+function normalizeDateOnly(value) {
+  const text = String(value ?? '').trim();
+  const datePrefix = text.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (datePrefix) {
+    const parts = parseDateKey(datePrefix[1]);
+    return formatDateKey(parts.year, parts.month, parts.day);
+  }
+
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    throw new Error('无效日期');
+  }
+  return formatDateKey(date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate());
+}
+
+function dateKeyToDate(dateKey) {
+  const { year, month, day } = parseDateKey(dateKey);
+  return new Date(Date.UTC(year, month - 1, day));
+}
+
+function getTodayDateKey(timezone = 'UTC') {
+  const { year, month, day } = getDatePartsInTimezone(new Date(), timezone);
+  return formatDateKey(year, month, day);
+}
+
+function getDateKeyDifference(targetKey, baseKey) {
+  return Math.round((dateKeyToDate(targetKey).getTime() - dateKeyToDate(baseKey).getTime()) / DAY_IN_MILLISECONDS);
+}
+
+function addGregorianDateKey(dateKey, periodValue, periodUnit) {
+  return formatDateKeyParts(addGregorianPeriod(dateKeyToDate(dateKey), periodValue, periodUnit));
+}
+
+function formatDateKeyParts(date) {
+  return formatDateKey(date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate());
+}
+
+function addLunarDateKey(dateKey, periodValue, periodUnit) {
+  const { year, month, day } = parseDateKey(dateKey);
+  const lunar = lunarCalendar.solar2lunar(year, month, day);
+  if (!lunar) {
+    return null;
+  }
+  const nextLunar = lunarBiz.addLunarPeriod(lunar, Number(periodValue), periodUnit);
+  const solar = lunarBiz.lunar2solar(nextLunar);
+  return solar ? formatDateKey(solar.year, solar.month, solar.day) : null;
+}
+
+function normalizeSubscriptionDates(subscription) {
+  const normalized = { ...subscription };
+  if (normalized.startDate) {
+    normalized.startDate = normalizeDateOnly(normalized.startDate);
+  }
+  normalized.expiryDate = normalizeDateOnly(normalized.expiryDate);
+  return normalized;
+}
+
+function formatDateKeyForDisplay(dateKey, timezone = 'UTC') {
+  const { year, month, day } = parseDateKey(normalizeDateOnly(dateKey));
+  return year + '/' + String(month).padStart(2, '0') + '/' + String(day).padStart(2, '0');
+}
+
 function getTimestampInTimezone(timezone = 'UTC') {
   return getCurrentTimeInTimezone(timezone).getTime();
 }
@@ -42,8 +213,11 @@ function isExpired(targetTime, timezone = 'UTC') {
 
 function formatTimeInTimezone(time, timezone = 'UTC', format = 'full') {
   try {
+    if (format === 'date' && typeof time === 'string' && /^\d{4}-\d{2}-\d{2}/.test(time)) {
+      return formatDateKeyForDisplay(time, timezone);
+    }
     const date = new Date(time);
-    
+
     if (format === 'date') {
       return date.toLocaleDateString('zh-CN', {
         timeZone: timezone,
@@ -99,7 +273,7 @@ function formatTimezoneDisplay(timezone = 'UTC') {
   try {
     const offset = getTimezoneOffset(timezone);
     const offsetStr = offset >= 0 ? `+${offset}` : `${offset}`;
-    
+
     // 时区中文名称映射
     const timezoneNames = {
       'UTC': '世界标准时间',
@@ -121,7 +295,7 @@ function formatTimezoneDisplay(timezone = 'UTC') {
       'Australia/Melbourne': '墨尔本时间',
       'Pacific/Auckland': '奥克兰时间'
     };
-    
+
     const timezoneName = timezoneNames[timezone] || timezone;
     return `${timezoneName} (UTC${offsetStr})`;
   } catch (error) {
@@ -140,17 +314,17 @@ function extractTimezone(request) {
   // 优先级：URL参数 > 请求头 > 默认值
   const url = new URL(request.url);
   const timezoneParam = url.searchParams.get('timezone');
-  
+
   if (timezoneParam) {
     return timezoneParam;
   }
-  
+
   // 从请求头获取时区
   const timezoneHeader = request.headers.get('X-Timezone');
   if (timezoneHeader) {
     return timezoneHeader;
   }
-  
+
   // 从Accept-Language头推断时区（简化处理）
   const acceptLanguage = request.headers.get('Accept-Language');
   if (acceptLanguage) {
@@ -163,7 +337,7 @@ function extractTimezone(request) {
       return 'Europe/London';
     }
   }
-  
+
   // 默认返回UTC
   return 'UTC';
 }
@@ -430,7 +604,7 @@ const loginPage = `
       <h1 class="text-2xl font-bold text-gray-800"><i class="fas fa-calendar-check mr-2"></i>订阅管理系统</h1>
       <p class="text-gray-600 mt-2">登录管理您的订阅提醒</p>
     </div>
-    
+
     <form id="loginForm" class="space-y-6">
       <div>
         <label for="username" class="block text-sm font-medium text-gray-700 mb-1">
@@ -439,7 +613,7 @@ const loginPage = `
         <input type="text" id="username" name="username" required
           class="input-field w-full px-4 py-3 rounded-lg text-gray-700 focus:outline-none">
       </div>
-      
+
       <div>
         <label for="password" class="block text-sm font-medium text-gray-700 mb-1">
           <i class="fas fa-lock mr-2"></i>密码
@@ -447,36 +621,36 @@ const loginPage = `
         <input type="password" id="password" name="password" required
           class="input-field w-full px-4 py-3 rounded-lg text-gray-700 focus:outline-none">
       </div>
-      
-      <button type="submit" 
+
+      <button type="submit"
         class="btn-primary w-full py-3 rounded-lg text-white font-medium focus:outline-none">
         <i class="fas fa-sign-in-alt mr-2"></i>登录
       </button>
-      
+
       <div id="errorMsg" class="text-red-500 text-center"></div>
     </form>
   </div>
-  
+
   <script>
     document.getElementById('loginForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const username = document.getElementById('username').value;
       const password = document.getElementById('password').value;
-      
+
       const button = e.target.querySelector('button');
       const originalContent = button.innerHTML;
       button.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i>登录中...';
       button.disabled = true;
-      
+
       try {
         const response = await fetch('/api/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ username, password })
         });
-        
+
         const result = await response.json();
-        
+
         if (result.success) {
           window.location.href = '/admin';
         } else {
@@ -647,14 +821,14 @@ const adminPage = `
     .hidden {
       display: none !important;
     }
-    
+
     .custom-date-picker {
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
       box-shadow: 0 10px 25px rgba(0, 0, 0, 0.15);
       border-radius: 12px;
       min-width: 380px;
     }
-    
+
     .custom-date-picker .calendar-day {
       display: flex;
       flex-direction: column;
@@ -669,30 +843,30 @@ const adminPage = `
       padding: 4px;
       font-size: 14px;
     }
-    
+
     .custom-date-picker .calendar-day:hover {
       background-color: #e0e7ff;
       transform: scale(1.05);
     }
-    
+
     .custom-date-picker .calendar-day.selected {
       background-color: #6366f1;
       color: white;
       transform: scale(1.1);
       box-shadow: 0 2px 8px rgba(99, 102, 241, 0.3);
     }
-    
+
     .custom-date-picker .calendar-day.today {
       background-color: #e0e7ff;
       color: #6366f1;
       font-weight: 600;
       border: 2px solid #6366f1;
     }
-    
+
     .custom-date-picker .calendar-day.other-month {
       color: #d1d5db;
     }
-    
+
     .custom-date-picker .calendar-day .lunar-text {
       font-size: 11px;
       line-height: 1.2;
@@ -701,33 +875,33 @@ const adminPage = `
       text-align: center;
       font-weight: 500;
     }
-    
+
     .custom-date-picker .calendar-day.selected .lunar-text {
       color: rgba(255, 255, 255, 0.9);
     }
-    
+
     .custom-date-picker .calendar-day.today .lunar-text {
       color: #6366f1;
     }
-    
+
     /* 月份和年份选择器样式 */
     .month-option, .year-option {
       transition: all 0.2s ease;
       border: 1px solid transparent;
     }
-    
+
     .month-option:hover, .year-option:hover {
       background-color: #e0e7ff !important;
       border-color: #6366f1;
       color: #6366f1;
     }
-    
+
     .month-option.selected, .year-option.selected {
       background-color: #6366f1 !important;
       color: white;
       border-color: #6366f1;
     }
-    
+
     .lunar-toggle {
       display: inline-flex;
       align-items: center;
@@ -775,7 +949,7 @@ const adminPage = `
       .responsive-table td:last-of-type { border-bottom: none; }
       .responsive-table td:before { content: attr(data-label); font-weight: 600; text-align: left; padding-right: 1rem; color: #374151; white-space: nowrap; }
       .action-buttons-wrapper { display: flex; flex-wrap: wrap; gap: 0.5rem; justify-content: flex-end; }
-      
+
       .notes-container, .hover-container {
         max-width: 180px; /* Adjust for new layout */
         text-align: right;
@@ -834,7 +1008,7 @@ const adminPage = `
       </div>
     </div>
   </nav>
-  
+
   <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
     <div class="flex justify-between items-center mb-6">
       <h2 class="text-2xl font-bold text-gray-800">订阅列表</h2>
@@ -848,7 +1022,7 @@ const adminPage = `
         </button>
       </div>
     </div>
-    
+
     <div class="table-container bg-white rounded-lg overflow-hidden">
       <div class="overflow-x-auto">
         <table class="w-full divide-y divide-gray-200 responsive-table">
@@ -892,10 +1066,10 @@ const adminPage = `
           </button>
         </div>
       </div>
-      
+
       <form id="subscriptionForm" class="p-6 space-y-6">
         <input type="hidden" id="subscriptionId">
-        
+
         <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
           <div>
             <label for="name" class="block text-sm font-medium text-gray-700 mb-1">订阅名称 *</label>
@@ -903,7 +1077,7 @@ const adminPage = `
               class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-indigo-500 focus:border-indigo-500">
             <div class="error-message text-red-500"></div>
           </div>
-          
+
           <div>
             <label for="customType" class="block text-sm font-medium text-gray-700 mb-1">订阅类型</label>
             <input type="text" id="customType" placeholder="例如：流媒体、云服务、软件、生日等"
@@ -911,7 +1085,7 @@ const adminPage = `
             <div class="error-message text-red-500"></div>
           </div>
         </div>
-        
+
         <div class="mb-4 flex items-center space-x-6">
           <label class="lunar-toggle">
             <input type="checkbox" id="showLunar" class="form-checkbox h-4 w-4 text-indigo-600">
@@ -947,7 +1121,7 @@ const adminPage = `
                       <i class="fas fa-chevron-right"></i>
                     </button>
                   </div>
-                  
+
                   <!-- 月份选择器 -->
                   <div id="startDateMonthPicker" class="hidden mb-4">
                     <div class="flex justify-between items-center mb-3">
@@ -971,7 +1145,7 @@ const adminPage = `
                       <button type="button" class="month-option px-3 py-2 text-sm rounded hover:bg-gray-100" data-month="11">12月</button>
                     </div>
                   </div>
-                  
+
                   <!-- 年份选择器 -->
                   <div id="startDateYearPicker" class="hidden mb-4">
                     <div class="flex justify-between items-center mb-3">
@@ -993,7 +1167,7 @@ const adminPage = `
                       <!-- 年份按钮将通过JavaScript动态生成 -->
                     </div>
                   </div>
-                  
+
                   <div class="grid grid-cols-7 gap-2 mb-3">
                     <div class="text-center text-sm font-semibold text-gray-600 py-2">日</div>
                     <div class="text-center text-sm font-semibold text-gray-600 py-2">一</div>
@@ -1004,7 +1178,7 @@ const adminPage = `
                     <div class="text-center text-sm font-semibold text-gray-600 py-2">六</div>
                   </div>
                   <div id="startDateCalendar" class="grid grid-cols-7 gap-2"></div>
-                  
+
                   <!-- 回到今天按钮 -->
                   <div class="mt-4 pt-3 border-t border-gray-200">
                     <button type="button" id="startDateGoToToday" class="w-full px-3 py-2 text-sm text-indigo-600 hover:bg-indigo-50 rounded-md">
@@ -1016,14 +1190,14 @@ const adminPage = `
             <div id="startDateLunar" class="lunar-display"></div>
             <div class="error-message text-red-500"></div>
           </div>
-          
+
           <div>
             <label for="periodValue" class="block text-sm font-medium text-gray-700 mb-1">周期数值 *</label>
             <input type="number" id="periodValue" min="1" value="1" required
               class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-indigo-500 focus:border-indigo-500">
             <div class="error-message text-red-500"></div>
           </div>
-          
+
           <div>
             <label for="periodUnit" class="block text-sm font-medium text-gray-700 mb-1">周期单位 *</label>
             <select id="periodUnit" required
@@ -1035,7 +1209,7 @@ const adminPage = `
             <div class="error-message text-red-500"></div>
           </div>
         </div>
-        
+
         <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
           <div>
             <label for="expiryDate" class="block text-sm font-medium text-gray-700 mb-1">到期日期 *</label>
@@ -1060,7 +1234,7 @@ const adminPage = `
                     <i class="fas fa-chevron-right"></i>
                   </button>
                 </div>
-                
+
                 <!-- 月份选择器 -->
                 <div id="expiryDateMonthPicker" class="hidden mb-4">
                   <div class="flex justify-between items-center mb-3">
@@ -1084,7 +1258,7 @@ const adminPage = `
                     <button type="button" class="month-option px-3 py-2 text-sm rounded hover:bg-gray-100" data-month="11">12月</button>
                   </div>
                 </div>
-                
+
                 <!-- 年份选择器 -->
                 <div id="expiryDateYearPicker" class="hidden mb-4">
                   <div class="flex justify-between items-center mb-3">
@@ -1106,7 +1280,7 @@ const adminPage = `
                     <!-- 年份按钮将通过JavaScript动态生成 -->
                   </div>
                 </div>
-                
+
                 <div class="grid grid-cols-7 gap-2 mb-3">
                   <div class="text-center text-sm font-semibold text-gray-600 py-2">日</div>
                   <div class="text-center text-sm font-semibold text-gray-600 py-2">一</div>
@@ -1117,7 +1291,7 @@ const adminPage = `
                   <div class="text-center text-sm font-semibold text-gray-600 py-2">六</div>
                 </div>
                 <div id="expiryDateCalendar" class="grid grid-cols-7 gap-2"></div>
-                
+
                 <!-- 回到今天按钮 -->
                 <div class="mt-4 pt-3 border-t border-gray-200">
                   <button type="button" id="expiryDateGoToToday" class="w-full px-3 py-2 text-sm text-indigo-600 hover:bg-indigo-50 rounded-md">
@@ -1129,14 +1303,14 @@ const adminPage = `
             <div id="expiryDateLunar" class="lunar-display"></div>
             <div class="error-message text-red-500"></div>
             <div class="flex justify-end mt-2">
-              <button type="button" id="calculateExpiryBtn" 
+              <button type="button" id="calculateExpiryBtn"
                 class="btn-primary text-white px-4 py-2 rounded-md text-sm font-medium whitespace-nowrap">
                 <i class="fas fa-calculator mr-2"></i>自动计算到期日期
               </button>
             </div>
           </div>
         </div>
-        
+
         <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
           <div>
             <label for="reminderDays" class="block text-sm font-medium text-gray-700 mb-1">提前提醒天数</label>
@@ -1145,37 +1319,37 @@ const adminPage = `
             <p class="text-xs text-gray-500 mt-1">0 = 仅到期日当天提醒，1+ = 提前N天开始提醒</p>
             <div class="error-message text-red-500"></div>
           </div>
-          
+
           <div>
             <label class="block text-sm font-medium text-gray-700 mb-3">选项设置</label>
             <div class="space-y-2">
               <label class="inline-flex items-center">
-                <input type="checkbox" id="isActive" checked 
+                <input type="checkbox" id="isActive" checked
                   class="form-checkbox h-4 w-4 text-indigo-600 rounded border-gray-300 focus:ring-indigo-500">
                 <span class="ml-2 text-sm text-gray-700">启用订阅</span>
               </label>
               <label class="inline-flex items-center">
-                <input type="checkbox" id="autoRenew" checked 
+                <input type="checkbox" id="autoRenew" checked
                   class="form-checkbox h-4 w-4 text-indigo-600 rounded border-gray-300 focus:ring-indigo-500">
                 <span class="ml-2 text-sm text-gray-700">自动续订</span>
               </label>
             </div>
           </div>
         </div>
-        
+
         <div>
           <label for="notes" class="block text-sm font-medium text-gray-700 mb-1">备注</label>
           <textarea id="notes" rows="3" placeholder="可添加相关备注信息..."
             class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-indigo-500 focus:border-indigo-500"></textarea>
           <div class="error-message text-red-500"></div>
         </div>
-        
+
         <div class="flex justify-end space-x-3 pt-4 border-t border-gray-200">
-          <button type="button" id="cancelBtn" 
+          <button type="button" id="cancelBtn"
             class="px-4 py-2 border border-gray-300 rounded-md text-sm font-medium text-gray-700 hover:bg-gray-50">
             取消
           </button>
-          <button type="submit" 
+          <button type="submit"
             class="btn-primary text-white px-4 py-2 rounded-md text-sm font-medium">
             <i class="fas fa-save mr-2"></i>保存
           </button>
@@ -1190,7 +1364,7 @@ const adminPage = `
       try {
         const timezone = 'Asia/Shanghai';
         const dateObj = new Date(date);
-        
+
         if (format === 'date') {
           return dateObj.toLocaleDateString('zh-CN', {
             timeZone: timezone,
@@ -1355,7 +1529,7 @@ const adminPage = `
         };
       }
     };
-	
+
 
 // 新增修改，农历转公历（简化，适用1900-2100年）
 function lunar2solar(lunar) {
@@ -1420,6 +1594,84 @@ function addLunarPeriod(lunar, periodValue, periodUnit) {
   return { year, month, day, isLeap };
 }
 
+// 前端按公历加周期，月末和闰年日期会截断到目标月最后一天
+function addGregorianPeriod(date, periodValue, periodUnit) {
+  const source = new Date(date);
+  const year = source.getFullYear();
+  const month = source.getMonth();
+  const day = source.getDate();
+  const value = Number(periodValue);
+
+  if (!Number.isInteger(value) || value <= 0) {
+    return source;
+  }
+  if (periodUnit === 'day') {
+    return new Date(year, month, day + value);
+  }
+
+  let targetYear = year;
+  let targetMonth = month;
+  if (periodUnit === 'month') {
+    const totalMonths = year * 12 + month + value;
+    targetYear = Math.floor(totalMonths / 12);
+    targetMonth = totalMonths % 12;
+  } else if (periodUnit === 'year') {
+    targetYear += value;
+  } else {
+    return source;
+  }
+
+  const maxDay = new Date(targetYear, targetMonth + 1, 0).getDate();
+  return new Date(targetYear, targetMonth, Math.min(day, maxDay));
+}
+
+function normalizeDateOnly(value) {
+  const text = String(value ?? '').trim();
+  const match = text.match(/^(\\d{4}-\\d{2}-\\d{2})/);
+  if (!match) {
+    throw new Error('无效日期');
+  }
+  return match[1];
+}
+
+function parseDateKey(dateKey) {
+  const match = normalizeDateOnly(dateKey).match(/^(\\d{4})-(\\d{2})-(\\d{2})$/);
+  return {
+    year: Number(match[1]),
+    month: Number(match[2]),
+    day: Number(match[3])
+  };
+}
+
+function dateKeyToLocalDate(dateKey) {
+  const { year, month, day } = parseDateKey(dateKey);
+  return new Date(year, month - 1, day, 12, 0, 0, 0);
+}
+
+function getDateKeyInTimezone(date, timezone) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(date);
+  const get = type => Number(parts.find(item => item.type === type).value);
+  return String(get('year')).padStart(4, '0') + '-' +
+    String(get('month')).padStart(2, '0') + '-' +
+    String(get('day')).padStart(2, '0');
+}
+
+function getDateKeyDifference(targetKey, baseKey) {
+  const target = parseDateKey(targetKey);
+  const base = parseDateKey(baseKey);
+  return Math.round((Date.UTC(target.year, target.month - 1, target.day) - Date.UTC(base.year, base.month - 1, base.day)) / (24 * 60 * 60 * 1000));
+}
+
+function formatDateKeyForDisplay(dateKey, timezone) {
+  const { year, month, day } = parseDateKey(dateKey);
+  return year + '/' + String(month).padStart(2, '0') + '/' + String(day).padStart(2, '0');
+}
+
 // 前端版本的 lunarBiz 对象
 const lunarBiz = {
   // 农历加周期，返回新的农历日期对象
@@ -1456,8 +1708,9 @@ const lunarBiz = {
         return;
       }
 
-      const date = new Date(dateInput.value);
-      const lunar = lunarCalendar.solar2lunar(date.getFullYear(), date.getMonth() + 1, date.getDate());
+      const dateKey = normalizeDateOnly(dateInput.value);
+      const { year, month, day } = parseDateKey(dateKey);
+      const lunar = lunarCalendar.solar2lunar(year, month, day);
 
       if (lunar) {
         lunarDisplay.textContent = '农历：' + lunar.fullStr;
@@ -1472,7 +1725,7 @@ const lunarBiz = {
       if (!showLunar) {
         return;
       }
-      
+
       updateLunarDisplay('startDate', 'startDateLunar');
       updateLunarDisplay('expiryDate', 'expiryDateLunar');
 
@@ -1485,7 +1738,7 @@ const lunarBiz = {
       if (!showLunar) {
         return;
       }
-      
+
       const saved = localStorage.getItem('showLunar');
       if (saved !== null) {
         showLunar.checked = saved === 'true';
@@ -1507,13 +1760,14 @@ const lunarBiz = {
       const container = document.getElementById('toast-container');
       const toast = document.createElement('div');
       toast.className = 'toast ' + type;
-      
+
       const icon = type === 'success' ? 'check-circle' :
                    type === 'error' ? 'exclamation-circle' :
                    type === 'warning' ? 'exclamation-triangle' : 'info-circle';
-      
-      toast.innerHTML = '<div class="flex items-center"><i class="fas fa-' + icon + ' mr-2"></i><span>' + message + '</span></div>';
-      
+
+      toast.innerHTML = '<div class="flex items-center"><i class="fas fa-' + icon + ' mr-2"></i><span></span></div>';
+      toast.querySelector('span').textContent = String(message ?? '');
+
       container.appendChild(toast);
       setTimeout(() => toast.classList.add('show'), 100);
       setTimeout(() => {
@@ -1578,14 +1832,27 @@ const lunarBiz = {
     }
 
     // 创建带悬浮提示的文本元素
+    function escapeHtml(value) {
+      const entities = {
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;'
+      };
+      return String(value ?? '').replace(/[&<>"']/g, character => entities[character]);
+    }
+
     function createHoverText(text, maxLength = 30, className = 'text-sm text-gray-900') {
-      if (!text || text.length <= maxLength) {
-        return '<div class="' + className + '">' + text + '</div>';
+      const normalizedText = String(text ?? '');
+      const safeText = escapeHtml(normalizedText);
+      if (!normalizedText || normalizedText.length <= maxLength) {
+        return '<div class="' + className + '">' + safeText + '</div>';
       }
 
-      const truncated = text.substring(0, maxLength) + '...';
+      const truncated = escapeHtml(normalizedText.substring(0, maxLength)) + '...';
       return '<div class="hover-container">' +
-        '<div class="hover-text ' + className + '" data-full-text="' + text.replace(/"/g, '&quot;') + '">' +
+        '<div class="hover-text ' + className + '" data-full-text="' + safeText + '">' +
           truncated +
         '</div>' +
         '<div class="hover-tooltip"></div>' +
@@ -1611,22 +1878,22 @@ const lunarBiz = {
 
         const response = await fetch('/api/subscriptions');
         const data = await response.json();
-        
+
         tbody.innerHTML = '';
-        
+
         if (data.length === 0) {
           tbody.innerHTML = '<tr><td colspan="6" class="text-center py-4 text-gray-500">没有订阅数据</td></tr>';
           return;
         }
-        
+
         // 按到期时间升序排序（最早到期的在前）
-        data.sort((a, b) => new Date(a.expiryDate) - new Date(b.expiryDate));
-        
+        data.sort((a, b) => normalizeDateOnly(a.expiryDate).localeCompare(normalizeDateOnly(b.expiryDate)));
+
 		//新增修改，添加日历类型
         data.forEach(subscription => {
           const row = document.createElement('tr');
           row.className = subscription.isActive === false ? 'hover:bg-gray-50 bg-gray-100' : 'hover:bg-gray-50';
-          
+
 		  // 新增修改：日历类型显示
 		  let calendarTypeHtml = '';
 		  if (subscription.useLunar) {
@@ -1634,55 +1901,32 @@ const lunarBiz = {
 		  } else {
 			calendarTypeHtml = '<div class="text-xs text-gray-600 mt-1">日历类型：公历</div>';
 		  }
-		  
-          const expiryDate = new Date(subscription.expiryDate);
-          // 使用配置的时区计算天数差，确保时区变化时天数计算正确
-          const currentTime = new Date();
-          
-          // 获取当前时间在配置时区的日期部分（午夜时间）
-          const currentDtf = new Intl.DateTimeFormat('en-US', {
-            timeZone: globalTimezone,
-            hour12: false,
-            year: 'numeric', month: '2-digit', day: '2-digit'
-          });
-          const currentParts = currentDtf.formatToParts(currentTime);
-          const getCurrent = type => Number(currentParts.find(x => x.type === type).value);
-          const currentDateInTimezone = Date.UTC(getCurrent('year'), getCurrent('month') - 1, getCurrent('day'), 0, 0, 0);
-          
-          // 获取到期时间在配置时区的日期部分（午夜时间）
-          const expiryDtf = new Intl.DateTimeFormat('en-US', {
-            timeZone: globalTimezone,
-            hour12: false,
-            year: 'numeric', month: '2-digit', day: '2-digit'
-          });
-          const expiryParts = expiryDtf.formatToParts(expiryDate);
-          const getExpiry = type => Number(expiryParts.find(x => x.type === type).value);
-          const expiryDateInTimezone = Date.UTC(getExpiry('year'), getExpiry('month') - 1, getExpiry('day'), 0, 0, 0);
-          
-          // 计算天数差（基于时区日期的午夜时间）
-          const daysDiff = Math.round((expiryDateInTimezone - currentDateInTimezone) / (1000 * 60 * 60 * 24));
-          
+
+          const expiryDateKey = normalizeDateOnly(subscription.expiryDate);
+          const currentDateKey = getDateKeyInTimezone(new Date(), globalTimezone);
+          const daysDiff = getDateKeyDifference(expiryDateKey, currentDateKey);
+
           let statusHtml = '';
           if (!subscription.isActive) {
             statusHtml = '<span class="px-2 py-1 text-xs font-medium rounded-full text-white bg-gray-500"><i class="fas fa-pause-circle mr-1"></i>已停用</span>';
           } else if (daysDiff < 0) {
             statusHtml = '<span class="px-2 py-1 text-xs font-medium rounded-full text-white bg-red-500"><i class="fas fa-exclamation-circle mr-1"></i>已过期</span>';
-          } else if (daysDiff <= (subscription.reminderDays || 7)) {
+          } else if (daysDiff <= (subscription.reminderDays !== undefined ? subscription.reminderDays : 7)) {
             statusHtml = '<span class="px-2 py-1 text-xs font-medium rounded-full text-white bg-yellow-500"><i class="fas fa-exclamation-triangle mr-1"></i>即将到期</span>';
           } else {
             statusHtml = '<span class="px-2 py-1 text-xs font-medium rounded-full text-white bg-green-500"><i class="fas fa-check-circle mr-1"></i>正常</span>';
           }
-          
+
           let periodText = '';
           if (subscription.periodValue && subscription.periodUnit) {
             const unitMap = { day: '天', month: '月', year: '年' };
             periodText = subscription.periodValue + ' ' + (unitMap[subscription.periodUnit] || subscription.periodUnit);
           }
-          
-          const autoRenewIcon = subscription.autoRenew !== false ? 
-            '<i class="fas fa-sync-alt text-blue-500 ml-1" title="自动续订"></i>' : 
+
+          const autoRenewIcon = subscription.autoRenew !== false ?
+            '<i class="fas fa-sync-alt text-blue-500 ml-1" title="自动续订"></i>' :
             '<i class="fas fa-ban text-gray-400 ml-1" title="不自动续订"></i>';
-          
+
           // 检查是否显示农历
           const showLunar = listShowLunar ? listShowLunar.checked : false;
           let lunarExpiryText = '';
@@ -1690,13 +1934,13 @@ const lunarBiz = {
 
           if (showLunar) {
             // 计算农历日期
-            const expiryDateObj = new Date(subscription.expiryDate);
-            const lunarExpiry = lunarCalendar.solar2lunar(expiryDateObj.getFullYear(), expiryDateObj.getMonth() + 1, expiryDateObj.getDate());
+            const expiryParts = parseDateKey(normalizeDateOnly(subscription.expiryDate));
+            const lunarExpiry = lunarCalendar.solar2lunar(expiryParts.year, expiryParts.month, expiryParts.day);
             lunarExpiryText = lunarExpiry ? lunarExpiry.fullStr : '';
 
             if (subscription.startDate) {
-              const startDateObj = new Date(subscription.startDate);
-              const lunarStart = lunarCalendar.solar2lunar(startDateObj.getFullYear(), startDateObj.getMonth() + 1, startDateObj.getDate());
+              const startParts = parseDateKey(normalizeDateOnly(subscription.startDate));
+              const lunarStart = lunarCalendar.solar2lunar(startParts.year, startParts.month, startParts.day);
               startLunarText = lunarStart ? lunarStart.fullStr : '';
             }
           }
@@ -1704,17 +1948,18 @@ const lunarBiz = {
           // 处理备注显示
           let notesHtml = '';
           if (subscription.notes) {
-            const notes = subscription.notes;
+            const notes = String(subscription.notes);
+            const safeNotes = escapeHtml(notes);
             if (notes.length > 50) {
-              const truncatedNotes = notes.substring(0, 50) + '...';
+              const truncatedNotes = escapeHtml(notes.substring(0, 50)) + '...';
               notesHtml = '<div class="notes-container">' +
-                '<div class="notes-text text-xs text-gray-500" data-full-notes="' + notes.replace(/"/g, '&quot;') + '">' +
+                '<div class="notes-text text-xs text-gray-500" data-full-notes="' + safeNotes + '">' +
                   truncatedNotes +
                 '</div>' +
                 '<div class="notes-tooltip"></div>' +
               '</div>';
             } else {
-              notesHtml = '<div class="text-xs text-gray-500">' + notes + '</div>';
+              notesHtml = '<div class="text-xs text-gray-500">' + safeNotes + '</div>';
             }
           }
 
@@ -1723,21 +1968,11 @@ const lunarBiz = {
 		  const typeHtml = createHoverText((subscription.customType || '其他'), 15, 'text-sm text-gray-900');
 		  const periodHtml = periodText ? createHoverText('周期: ' + periodText, 20, 'text-xs text-gray-500 mt-1') : '';
 
-          // 到期时间相关信息 - 使用全局时区
-          function formatDateInTimezone(date, timezone) {
-            return date.toLocaleDateString('zh-CN', { 
-              timeZone: timezone, 
-              year: 'numeric', 
-              month: '2-digit', 
-              day: '2-digit' 
-            });
-          }
-          
-          const expiryDateText = formatDateInTimezone(new Date(subscription.expiryDate), globalTimezone);
+          const expiryDateText = formatDateKeyForDisplay(normalizeDateOnly(subscription.expiryDate), globalTimezone);
           const lunarHtml = lunarExpiryText ? createHoverText('农历: ' + lunarExpiryText, 25, 'text-xs text-blue-600 mt-1') : '';
           const daysLeftText = daysDiff < 0 ? '已过期' + Math.abs(daysDiff) + '天' : '还剩' + daysDiff + '天';
           const startDateText = subscription.startDate ?
-            '开始: ' + formatDateInTimezone(new Date(subscription.startDate), globalTimezone) + (startLunarText ? ' (' + startLunarText + ')' : '') : '';
+                        '开始: ' + formatDateKeyForDisplay(normalizeDateOnly(subscription.startDate), globalTimezone) + (startLunarText ? ' (' + startLunarText + ')' : '') : '';
           const startDateHtml = startDateText ? createHoverText(startDateText, 30, 'text-xs text-gray-500 mt-1') : '';
 
 		  //新增修改，修改日历类型
@@ -1777,15 +2012,15 @@ const lunarBiz = {
 
 		  tbody.appendChild(row);
         });
-        
+
         document.querySelectorAll('.edit').forEach(button => {
           button.addEventListener('click', editSubscription);
         });
-        
+
         document.querySelectorAll('.delete').forEach(button => {
           button.addEventListener('click', deleteSubscription);
         });
-        
+
         document.querySelectorAll('.toggle-status').forEach(button => {
           button.addEventListener('click', toggleSubscriptionStatus);
         });
@@ -1892,7 +2127,7 @@ const lunarBiz = {
         showToast('加载订阅列表失败', 'error');
       }
     }
-    
+
     async function testSubscriptionNotification(e) {
         const button = e.target.tagName === 'BUTTON' ? e.target : e.target.parentElement;
         const id = button.dataset.id;
@@ -1916,24 +2151,24 @@ const lunarBiz = {
             button.disabled = false;
         }
     }
-    
+
     async function toggleSubscriptionStatus(e) {
       const id = e.target.dataset.id || e.target.parentElement.dataset.id;
       const action = e.target.dataset.action || e.target.parentElement.dataset.action;
       const isActivate = action === 'activate';
-      
+
       const button = e.target.tagName === 'BUTTON' ? e.target : e.target.parentElement;
       const originalContent = button.innerHTML;
       button.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i>' + (isActivate ? '启用中...' : '停用中...');
       button.disabled = true;
-      
+
       try {
         const response = await fetch('/api/subscriptions/' + id + '/toggle-status', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ isActive: isActivate })
         });
-        
+
         if (response.ok) {
           showToast((isActivate ? '启用' : '停用') + '成功', 'success');
           loadSubscriptions();
@@ -1950,7 +2185,7 @@ const lunarBiz = {
         button.disabled = false;
       }
     }
-    
+
     document.getElementById('addSubscriptionBtn').addEventListener('click', () => {
       document.getElementById('modalTitle').textContent = '添加新订阅';
       document.getElementById('subscriptionModal').classList.remove('hidden');
@@ -1959,7 +2194,7 @@ const lunarBiz = {
       document.getElementById('subscriptionId').value = '';
       clearFieldErrors();
 
-      const today = new Date().toISOString().split('T')[0]; // 前端使用本地时间
+      const today = getDateKeyInTimezone(new Date(), globalTimezone);
       document.getElementById('startDate').value = today;
       document.getElementById('reminderDays').value = '7';
       document.getElementById('isActive').checked = true;
@@ -1974,7 +2209,7 @@ const lunarBiz = {
     class CustomDatePicker {
       constructor(inputId, pickerId, calendarId, monthId, yearId, prevBtnId, nextBtnId) {
         console.log('CustomDatePicker 构造函数:', { inputId, pickerId, calendarId, monthId, yearId, prevBtnId, nextBtnId });
-        
+
         this.input = document.getElementById(inputId);
         this.picker = document.getElementById(pickerId);
         this.calendar = document.getElementById(calendarId);
@@ -1982,7 +2217,7 @@ const lunarBiz = {
         this.yearElement = document.getElementById(yearId);
         this.prevBtn = document.getElementById(prevBtnId);
         this.nextBtn = document.getElementById(nextBtnId);
-        
+
         // 新增元素
         this.monthPicker = document.getElementById(pickerId.replace('Picker', 'MonthPicker'));
         this.yearPicker = document.getElementById(pickerId.replace('Picker', 'YearPicker'));
@@ -1993,7 +2228,7 @@ const lunarBiz = {
         this.nextYearDecadeBtn = document.getElementById(pickerId.replace('Picker', 'NextYearDecade'));
         this.yearRangeElement = document.getElementById(pickerId.replace('Picker', 'YearRange'));
         this.yearGrid = document.getElementById(pickerId.replace('Picker', 'YearGrid'));
-        
+
         console.log('找到的元素:', {
           input: !!this.input,
           picker: !!this.picker,
@@ -2003,18 +2238,18 @@ const lunarBiz = {
           prevBtn: !!this.prevBtn,
           nextBtn: !!this.nextBtn
         });
-        
+
         this.currentDate = new Date();
         this.selectedDate = null;
         this.currentView = 'calendar'; // 'calendar', 'month', 'year'
         this.yearDecade = Math.floor(this.currentDate.getFullYear() / 10) * 10;
-        
+
         this.init();
       }
-      
+
       init() {
         console.log('初始化日期选择器，输入框:', !!this.input, '选择器:', !!this.picker);
-        
+
         // 绑定基本事件
         if (this.input) {
           // 移除之前的事件监听器（如果存在）
@@ -2022,32 +2257,32 @@ const lunarBiz = {
           this._forceShowHandler = () => this.forceShow();
           this.input.addEventListener('click', this._forceShowHandler);
         }
-        
+
         if (this.prevBtn) {
           this.prevBtn.removeEventListener('click', this._prevHandler);
           this._prevHandler = () => this.previousMonth();
           this.prevBtn.addEventListener('click', this._prevHandler);
         }
-        
+
         if (this.nextBtn) {
           this.nextBtn.removeEventListener('click', this._nextHandler);
           this._nextHandler = () => this.nextMonth();
           this.nextBtn.addEventListener('click', this._nextHandler);
         }
-        
+
         // 绑定月份和年份点击事件
         if (this.monthElement) {
           this.monthElement.removeEventListener('click', this._showMonthHandler);
           this._showMonthHandler = () => this.showMonthPicker();
           this.monthElement.addEventListener('click', this._showMonthHandler);
         }
-        
+
         if (this.yearElement) {
           this.yearElement.removeEventListener('click', this._showYearHandler);
           this._showYearHandler = () => this.showYearPicker();
           this.yearElement.addEventListener('click', this._showYearHandler);
         }
-        
+
         // 绑定月份选择器事件
         if (this.monthPicker) {
           this.monthPicker.removeEventListener('click', this._monthSelectHandler);
@@ -2059,19 +2294,19 @@ const lunarBiz = {
           };
           this.monthPicker.addEventListener('click', this._monthSelectHandler);
         }
-        
+
         if (this.backToCalendarBtn) {
           this.backToCalendarBtn.removeEventListener('click', this._backToCalendarHandler);
           this._backToCalendarHandler = () => this.showCalendar();
           this.backToCalendarBtn.addEventListener('click', this._backToCalendarHandler);
         }
-        
+
         if (this.backToCalendarFromYearBtn) {
           this.backToCalendarFromYearBtn.removeEventListener('click', this._backToCalendarFromYearHandler);
           this._backToCalendarFromYearHandler = () => this.showCalendar();
           this.backToCalendarFromYearBtn.addEventListener('click', this._backToCalendarFromYearHandler);
         }
-        
+
         // 绑定年份选择器事件
         if (this.prevYearDecadeBtn) {
         this.prevYearDecadeBtn.removeEventListener('click', this._prevYearDecadeHandler);
@@ -2090,14 +2325,14 @@ const lunarBiz = {
         };
         this.nextYearDecadeBtn.addEventListener('click', this._nextYearDecadeHandler);
 }
-        
+
         // 绑定回到今天事件
         if (this.goToTodayBtn) {
           this.goToTodayBtn.removeEventListener('click', this._goToTodayHandler);
           this._goToTodayHandler = () => this.goToToday();
           this.goToTodayBtn.addEventListener('click', this._goToTodayHandler);
         }
-        
+
         // 点击外部关闭
         if (this._outsideClickHandler) {
           document.removeEventListener('click', this._outsideClickHandler);
@@ -2109,18 +2344,18 @@ const lunarBiz = {
           }
         };
         document.addEventListener('click', this._outsideClickHandler);
-        
+
         // 初始化显示
         this.render();
         this.renderYearGrid();
       }
-      
+
       toggle() {
         console.log('toggle 被调用');
         console.log('picker 元素:', this.picker);
         console.log('picker 类名:', this.picker ? this.picker.className : 'null');
         console.log('是否包含 hidden:', this.picker ? this.picker.classList.contains('hidden') : 'null');
-        
+
         if (this.picker && this.picker.classList.contains('hidden')) {
           console.log('显示日期选择器');
           this.show();
@@ -2129,7 +2364,7 @@ const lunarBiz = {
           this.hide();
         }
       }
-      
+
       // 强制显示日期选择器
       forceShow() {
         console.log('forceShow 被调用');
@@ -2145,30 +2380,30 @@ const lunarBiz = {
           console.error('日期选择器元素不存在');
         }
       }
-      
+
       show() {
         if (this.picker) {
           this.picker.classList.remove('hidden');
           this.render();
         }
       }
-      
+
       hide() {
         if (this.picker) {
           this.picker.classList.add('hidden');
         }
       }
-      
+
       previousMonth() {
         this.currentDate.setMonth(this.currentDate.getMonth() - 1);
         this.render();
       }
-      
+
       nextMonth() {
         this.currentDate.setMonth(this.currentDate.getMonth() + 1);
         this.render();
       }
-      
+
       selectDate(date) {
         this.selectedDate = date;
         if (this.input) {
@@ -2179,57 +2414,57 @@ const lunarBiz = {
           this.input.value = year + '-' + month + '-' + day;
         }
         this.hide();
-        
+
         // 触发change事件，但不冒泡到表单
         if (this.input) {
           const event = new Event('change', { bubbles: false });
           this.input.dispatchEvent(event);
         }
       }
-      
+
       render() {
         if (!this.monthElement || !this.yearElement || !this.calendar) return;
-        
+
         const year = this.currentDate.getFullYear();
         const month = this.currentDate.getMonth();
-        
+
         // 更新月份年份显示
         this.monthElement.textContent = (month + 1) + '月';
         this.yearElement.textContent = year;
-        
+
         // 清空日历
         this.calendar.innerHTML = '';
-        
+
         // 获取当月第一天和最后一天
         const firstDay = new Date(year, month, 1);
         const lastDay = new Date(year, month + 1, 0);
         const startDate = new Date(firstDay);
         startDate.setDate(startDate.getDate() - firstDay.getDay());
-        
+
         // 生成日历网格
         for (let i = 0; i < 42; i++) {
           const date = new Date(startDate);
           date.setDate(startDate.getDate() + i);
-          
+
           const dayElement = document.createElement('div');
           dayElement.className = 'calendar-day';
-          
+
           // 判断是否是当前月份
           if (date.getMonth() !== month) {
             dayElement.classList.add('other-month');
           }
-          
+
           // 判断是否是今天
           const today = new Date();
           if (date.toDateString() === today.toDateString()) {
             dayElement.classList.add('today');
           }
-          
+
           // 判断是否是选中日期
           if (this.selectedDate && date.toDateString() === this.selectedDate.toDateString()) {
             dayElement.classList.add('selected');
           }
-          
+
           // 获取农历信息
           let lunarText = '';
           try {
@@ -2246,17 +2481,17 @@ const lunarBiz = {
           } catch (error) {
             console.error('农历转换错误:', error);
           }
-          
+
           dayElement.innerHTML =
             '<div>' + date.getDate() + '</div>' +
             '<div class="lunar-text">' + lunarText + '</div>';
-          
+
           dayElement.addEventListener('click', () => this.selectDate(date));
-          
+
           this.calendar.appendChild(dayElement);
         }
       }
-      
+
       // 显示月份选择器
       showMonthPicker() {
         this.currentView = 'month';
@@ -2273,7 +2508,7 @@ const lunarBiz = {
           });
         }
       }
-      
+
       // 显示年份选择器
       showYearPicker() {
         this.currentView = 'year';
@@ -2283,58 +2518,58 @@ const lunarBiz = {
         }
         this.renderYearGrid();
       }
-      
+
       // 显示日历视图
       showCalendar() {
         this.currentView = 'calendar';
         this.hideAllViews();
         this.render();
       }
-      
+
       // 隐藏所有视图
       hideAllViews() {
         if (this.monthPicker) this.monthPicker.classList.add('hidden');
         if (this.yearPicker) this.yearPicker.classList.add('hidden');
         // 注意：不隐藏日历视图，因为它是主视图
       }
-      
+
       // 选择月份
       selectMonth(month) {
         this.currentDate.setMonth(month);
         this.showCalendar();
       }
-      
+
       // 选择年份
       selectYear(year) {
         this.currentDate.setFullYear(year);
         this.showCalendar();
       }
-      
+
       // 上一十年
       previousYearDecade() {
         this.yearDecade -= 10;
         this.renderYearGrid();
       }
-      
+
       // 下一十年
       nextYearDecade() {
         this.yearDecade += 10;
         this.renderYearGrid();
       }
-      
+
       // 渲染年份网格
       renderYearGrid() {
         if (!this.yearGrid || !this.yearRangeElement) return;
-        
+
         const startYear = this.yearDecade;
         const endYear = this.yearDecade + 9;
-        
+
         // 更新年份范围显示
         this.yearRangeElement.textContent = startYear + '-' + endYear;
-        
+
         // 清空年份网格
         this.yearGrid.innerHTML = '';
-        
+
         // 生成年份按钮
         for (let year = startYear; year <= endYear; year++) {
           const yearBtn = document.createElement('button');
@@ -2342,12 +2577,12 @@ const lunarBiz = {
           yearBtn.className = 'year-option px-3 py-2 text-sm rounded hover:bg-gray-100';
           yearBtn.textContent = year;
           yearBtn.dataset.year = year;
-          
+
           // 高亮当前年份
           if (year === this.currentDate.getFullYear()) {
             yearBtn.classList.add('bg-indigo-100', 'text-indigo-600');
           }
-          
+
           // 限制年份范围 1900-2100
           if (year < 1900 || year > 2100) {
             yearBtn.disabled = true;
@@ -2355,21 +2590,21 @@ const lunarBiz = {
           } else {
             yearBtn.addEventListener('click', () => this.selectYear(year));
           }
-          
+
           this.yearGrid.appendChild(yearBtn);
         }
       }
-      
+
       // 回到今天
       goToToday() {
         this.currentDate = new Date();
         this.yearDecade = Math.floor(this.currentDate.getFullYear() / 10) * 10;
         this.showCalendar();
       }
-      
+
       destroy() {
         this.hide();
-        
+
         // 清理事件监听器
         if (this.input && this._forceShowHandler) {
           this.input.removeEventListener('click', this._forceShowHandler);
@@ -2409,7 +2644,7 @@ const lunarBiz = {
         }
       }
     }
-    
+
     function setupModalEventListeners() {
       // 获取DOM元素
       const calculateExpiryBtn = document.getElementById('calculateExpiryBtn');
@@ -2418,33 +2653,33 @@ const lunarBiz = {
       const startDate = document.getElementById('startDate');
       const expiryDate = document.getElementById('expiryDate');
       const cancelBtn = document.getElementById('cancelBtn');
-      
-      // 直接绑定事件监听器（简化处理，避免重复移除的问题）
+
+      // 使用事件属性绑定，重复打开弹窗时不会累积监听器
       if (calculateExpiryBtn) {
-        calculateExpiryBtn.addEventListener('click', calculateExpiryDate);
+        calculateExpiryBtn.onclick = calculateExpiryDate;
       }
       if (useLunar) {
-        useLunar.addEventListener('change', calculateExpiryDate);
+        useLunar.onchange = calculateExpiryDate;
       }
       if (showLunar) {
-        showLunar.addEventListener('change', toggleLunarDisplay);
+        showLunar.onchange = toggleLunarDisplay;
       }
       if (startDate) {
-        startDate.addEventListener('change', () => updateLunarDisplay('startDate', 'startDateLunar'));
+        startDate.onchange = calculateExpiryDate;
       }
       if (expiryDate) {
-        expiryDate.addEventListener('change', () => updateLunarDisplay('expiryDate', 'expiryDateLunar'));
+        expiryDate.onchange = () => updateLunarDisplay('expiryDate', 'expiryDateLunar');
       }
       if (cancelBtn) {
-        cancelBtn.addEventListener('click', () => {
+        cancelBtn.onclick = () => {
           document.getElementById('subscriptionModal').classList.add('hidden');
-        });
+        };
       }
       // 为周期相关字段添加事件监听
       ['startDate', 'periodValue', 'periodUnit'].forEach(id => {
         const element = document.getElementById(id);
         if (element) {
-          element.addEventListener('change', calculateExpiryDate);
+          element.onchange = calculateExpiryDate;
         }
       });
 
@@ -2457,25 +2692,25 @@ const lunarBiz = {
         if (window.expiryDatePicker && typeof window.expiryDatePicker.destroy === 'function') {
           window.expiryDatePicker.destroy();
         }
-        
+
         // 清理全局变量
         window.startDatePicker = null;
         window.expiryDatePicker = null;
-        
+
         // 确保DOM元素存在后再创建选择器
         setTimeout(() => {
           console.log('创建开始日期选择器...');
           window.startDatePicker = new CustomDatePicker(
-            'startDate', 'startDatePicker', 'startDateCalendar', 
+            'startDate', 'startDatePicker', 'startDateCalendar',
             'startDateMonth', 'startDateYear', 'startDatePrevMonth', 'startDateNextMonth'
           );
-          
+
           console.log('创建到期日期选择器...');
           window.expiryDatePicker = new CustomDatePicker(
-            'expiryDate', 'expiryDatePicker', 'expiryDateCalendar', 
+            'expiryDate', 'expiryDatePicker', 'expiryDateCalendar',
             'expiryDateMonth', 'expiryDateYear', 'expiryDatePrevMonth', 'expiryDateNextMonth'
           );
-          
+
           console.log('日期选择器初始化完成');
         }, 50);
       } catch (error) {
@@ -2486,7 +2721,7 @@ const lunarBiz = {
       }
     }
 
-	// 3. 新增修改， calculateExpiryDate 函数，支持农历周期推算     
+	// 3. 新增修改， calculateExpiryDate 函数，支持农历周期推算
 	function calculateExpiryDate() {
 	  const startDate = document.getElementById('startDate').value;
 	  const periodValue = parseInt(document.getElementById('periodValue').value);
@@ -2498,41 +2733,43 @@ const lunarBiz = {
 	  }
 
 	  if (useLunar) {
-		// 农历推算
-		const start = new Date(startDate);
-		const lunar = lunarCalendar.solar2lunar(start.getFullYear(), start.getMonth() + 1, start.getDate());
+		const startDateKey = normalizeDateOnly(startDate);
+		const startParts = parseDateKey(startDateKey);
+		const lunar = lunarCalendar.solar2lunar(startParts.year, startParts.month, startParts.day);
+		if (!lunar) {
+		  return;
+		}
 		let nextLunar = addLunarPeriod(lunar, periodValue, periodUnit);
 		const solar = lunar2solar(nextLunar);
-		
-		// 使用与公历相同的方式创建日期  
-		const expiry = new Date(startDate); // 从原始日期开始  
-		expiry.setFullYear(solar.year);  
-		expiry.setMonth(solar.month - 1);  
-		expiry.setDate(solar.day);  
-		document.getElementById('expiryDate').value = expiry.toISOString().split('T')[0];
+		if (!solar) {
+		  return;
+		}
+
+		const expiryDateKey = String(solar.year).padStart(4, '0') + '-' +
+		  String(solar.month).padStart(2, '0') + '-' +
+		  String(solar.day).padStart(2, '0');
+		const start = dateKeyToLocalDate(startDateKey);
+		const expiry = dateKeyToLocalDate(expiryDateKey);
+		document.getElementById('expiryDate').value = expiryDateKey;
 		console.log('start:', start);
 		console.log('nextLunar:', nextLunar);
 		console.log('expiry:', expiry);
 		console.log('expiryDate:', document.getElementById('expiryDate').value);
-		
-		console.log('solar from lunar2solar:', solar);  
+
+		console.log('solar from lunar2solar:', solar);
 		console.log('solar.year:', solar.year, 'solar.month:', solar.month, 'solar.day:', solar.day);
-		console.log('expiry.getTime():', expiry.getTime());  
+		console.log('expiry.getTime():', expiry.getTime());
 		console.log('expiry.toString():', expiry.toString());
-		
-		
+
+
 	  } else {
-		// 公历推算
-		const start = new Date(startDate);
-		const expiry = new Date(start);
-		if (periodUnit === 'day') {
-		  expiry.setDate(start.getDate() + periodValue);
-		} else if (periodUnit === 'month') {
-		  expiry.setMonth(start.getMonth() + periodValue);
-		} else if (periodUnit === 'year') {
-		  expiry.setFullYear(start.getFullYear() + periodValue);
-		}
-		document.getElementById('expiryDate').value = expiry.toISOString().split('T')[0];
+		const startDateKey = normalizeDateOnly(startDate);
+		const start = dateKeyToLocalDate(startDateKey);
+		const expiry = addGregorianPeriod(start, periodValue, periodUnit);
+		const expiryDateKey = String(expiry.getFullYear()).padStart(4, '0') + '-' +
+		  String(expiry.getMonth() + 1).padStart(2, '0') + '-' +
+		  String(expiry.getDate()).padStart(2, '0');
+		document.getElementById('expiryDate').value = expiryDateKey;
 		console.log('start:', start);
 		console.log('expiry:', expiry);
 		console.log('expiryDate:', document.getElementById('expiryDate').value);
@@ -2542,29 +2779,29 @@ const lunarBiz = {
 	  updateLunarDisplay('startDate', 'startDateLunar');
 	  updateLunarDisplay('expiryDate', 'expiryDateLunar');
 	}
-    
+
     document.getElementById('closeModal').addEventListener('click', () => {
       document.getElementById('subscriptionModal').classList.add('hidden');
     });
-    
+
     // 禁止点击弹窗外区域关闭弹窗，防止误操作丢失内容
     // document.getElementById('subscriptionModal').addEventListener('click', (event) => {
     //   if (event.target === document.getElementById('subscriptionModal')) {
     //     document.getElementById('subscriptionModal').classList.add('hidden');
     //   }
     // });
-    
-	
+
+
 	// 4. 新增修改，监听 useLunar 复选框变化时也自动重新计算
-	// 注意：这个事件监听器已经在 setupModalEventListeners 中处理了   
+	// 注意：这个事件监听器已经在 setupModalEventListeners 中处理了
    // 新增修改，表单提交时带上 useLunar 字段
     document.getElementById('subscriptionForm').addEventListener('submit', async (e) => {
       e.preventDefault();
-      
+
       if (!validateForm()) {
         return;
       }
-      
+
       const id = document.getElementById('subscriptionId').value;
       const subscription = {
         name: document.getElementById('name').value.trim(),
@@ -2579,24 +2816,24 @@ const lunarBiz = {
         reminderDays: parseInt(document.getElementById('reminderDays').value) || 0,
 		useLunar: document.getElementById('useLunar').checked // 新增修改
       };
-      
+
       const submitButton = e.target.querySelector('button[type="submit"]');
       const originalContent = submitButton.innerHTML;
       submitButton.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i>' + (id ? '更新中...' : '保存中...');
       submitButton.disabled = true;
-      
+
       try {
         const url = id ? '/api/subscriptions/' + id : '/api/subscriptions';
         const method = id ? 'PUT' : 'POST';
-        
+
         const response = await fetch(url, {
           method: method,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(subscription)
         });
-        
+
         const result = await response.json();
-        
+
         if (result.success) {
           showToast((id ? '更新' : '添加') + '订阅成功', 'success');
           document.getElementById('subscriptionModal').classList.add('hidden');
@@ -2612,15 +2849,15 @@ const lunarBiz = {
         submitButton.disabled = false;
       }
     });
-    
+
 	    // 新增修改，编辑订阅时回显 useLunar 字段
     async function editSubscription(e) {
       const id = e.target.dataset.id || e.target.parentElement.dataset.id;
-      
+
       try {
         const response = await fetch('/api/subscriptions/' + id);
         const subscription = await response.json();
-        
+
         if (subscription) {
           document.getElementById('modalTitle').textContent = '编辑订阅';
           document.getElementById('subscriptionId').value = subscription.id;
@@ -2629,17 +2866,17 @@ const lunarBiz = {
           document.getElementById('notes').value = subscription.notes || '';
           document.getElementById('isActive').checked = subscription.isActive !== false;
           document.getElementById('autoRenew').checked = subscription.autoRenew !== false;
-          document.getElementById('startDate').value = subscription.startDate ? subscription.startDate.split('T')[0] : '';
-          document.getElementById('expiryDate').value = subscription.expiryDate ? subscription.expiryDate.split('T')[0] : '';
+          document.getElementById('startDate').value = subscription.startDate ? normalizeDateOnly(subscription.startDate) : '';
+          document.getElementById('expiryDate').value = subscription.expiryDate ? normalizeDateOnly(subscription.expiryDate) : '';
           document.getElementById('periodValue').value = subscription.periodValue || 1;
           document.getElementById('periodUnit').value = subscription.periodUnit || 'month';
           document.getElementById('reminderDays').value = subscription.reminderDays !== undefined ? subscription.reminderDays : 7;
 		  document.getElementById('useLunar').checked = !!subscription.useLunar; // 新增修改
-          
+
           clearFieldErrors();
           loadLunarPreference();
           document.getElementById('subscriptionModal').classList.remove('hidden');
-          
+
           // 重要：编辑订阅时也需要重新设置事件监听器
           setupModalEventListeners();
 
@@ -2654,24 +2891,24 @@ const lunarBiz = {
         showToast('获取订阅信息失败', 'error');
       }
     }
-    
+
     async function deleteSubscription(e) {
       const id = e.target.dataset.id || e.target.parentElement.dataset.id;
-      
+
       if (!confirm('确定要删除这个订阅吗？此操作不可恢复。')) {
         return;
       }
-      
+
       const button = e.target.tagName === 'BUTTON' ? e.target : e.target.parentElement;
       const originalContent = button.innerHTML;
       button.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i>删除中...';
       button.disabled = true;
-      
+
       try {
         const response = await fetch('/api/subscriptions/' + id, {
           method: 'DELETE'
         });
-        
+
         if (response.ok) {
           showToast('删除成功', 'success');
           loadSubscriptions();
@@ -2688,10 +2925,10 @@ const lunarBiz = {
         button.disabled = false;
       }
     }
-    
+
     // 全局时区配置
     let globalTimezone = 'UTC';
-    
+
     // 检测时区更新
     function checkTimezoneUpdate() {
       const lastUpdate = localStorage.getItem('timezoneUpdated');
@@ -2705,13 +2942,13 @@ const lunarBiz = {
         }
       }
     }
-    
+
     // 页面加载时检查时区更新
     window.addEventListener('load', () => {
       checkTimezoneUpdate();
       loadSubscriptions();
     });
-    
+
     // 定期检查时区更新（每2秒检查一次）
     setInterval(checkTimezoneUpdate, 2000);
 
@@ -2722,7 +2959,7 @@ const lunarBiz = {
         const response = await fetch('/api/config');
         const config = await response.json();
         globalTimezone = config.TIMEZONE || 'UTC';
-        
+
         // 格式化当前时间
         function formatTime(dt, tz) {
           return dt.toLocaleString('zh-CN', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -2742,7 +2979,7 @@ const lunarBiz = {
             const target = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second'));
             const utc = now.getTime();
             const offset = Math.round((target - utc) / (1000 * 60 * 60));
-            
+
             // 时区中文名称映射
             const timezoneNames = {
               'UTC': '世界标准时间',
@@ -2764,7 +3001,7 @@ const lunarBiz = {
               'Australia/Melbourne': '墨尔本时间',
               'Pacific/Auckland': '奥克兰时间'
             };
-            
+
             const offsetStr = offset >= 0 ? '+' + offset : offset;
             const timezoneName = timezoneNames[tz] || tz;
             return timezoneName + ' (UTC' + offsetStr + ')';
@@ -2785,25 +3022,9 @@ const lunarBiz = {
         update();
         // 每秒刷新
         setInterval(update, 1000);
-        
-        // 定期检查时区变化并重新加载订阅列表（每30秒检查一次）
-        setInterval(async () => {
-          try {
-            const response = await fetch('/api/config');
-            const config = await response.json();
-            const newTimezone = config.TIMEZONE || 'UTC';
-            
-            if (globalTimezone !== newTimezone) {
-              globalTimezone = newTimezone;
-              console.log('时区已更新为:', globalTimezone);
-              // 重新加载订阅列表以更新天数计算
-              loadSubscriptions();
-            }
-          } catch (error) {
-            console.error('检查时区更新失败:', error);
-          }
-        }, 30000);
-        
+
+        // 时区在页面加载时读取；修改配置后刷新页面即可，避免每30秒读取KV。
+
         // 初始加载订阅列表
         loadSubscriptions();
       } catch (e) {
@@ -2834,7 +3055,7 @@ const configPage = `
     .btn-primary:hover { transform: translateY(-2px); box-shadow: 0 5px 15px rgba(0, 0, 0, 0.1); }
     .btn-secondary { background: linear-gradient(135deg, #6b7280 0%, #4b5563 100%); transition: all 0.3s; }
     .btn-secondary:hover { transform: translateY(-2px); box-shadow: 0 5px 15px rgba(0, 0, 0, 0.1); }
-    
+
     .toast {
       position: fixed; top: 20px; right: 20px; padding: 12px 20px; border-radius: 8px;
       color: white; font-weight: 500; z-index: 1000; transform: translateX(400px);
@@ -2845,20 +3066,20 @@ const configPage = `
     .toast.error { background-color: #ef4444; }
     .toast.info { background-color: #3b82f6; }
     .toast.warning { background-color: #f59e0b; }
-    
-    .config-section { 
-      border: 1px solid #e5e7eb; 
-      border-radius: 8px; 
-      padding: 16px; 
-      margin-bottom: 24px; 
+
+    .config-section {
+      border: 1px solid #e5e7eb;
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 24px;
     }
-    .config-section.active { 
-      background-color: #f8fafc; 
-      border-color: #6366f1; 
+    .config-section.active {
+      background-color: #f8fafc;
+      border-color: #6366f1;
     }
-    .config-section.inactive { 
-      background-color: #f9fafb; 
-      opacity: 0.7; 
+    .config-section.inactive {
+      background-color: #f9fafb;
+      opacity: 0.7;
     }
   </style>
 </head>
@@ -2887,11 +3108,11 @@ const configPage = `
       </div>
     </div>
   </nav>
-  
+
   <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
     <div class="bg-white rounded-lg shadow-md p-6">
       <h2 class="text-2xl font-bold text-gray-800 mb-6">系统配置</h2>
-      
+
       <form id="configForm" class="space-y-8">
         <div class="border-b border-gray-200 pb-6">
           <h3 class="text-lg font-medium text-gray-900 mb-4">管理员账户</h3>
@@ -2907,11 +3128,11 @@ const configPage = `
             </div>
           </div>
         </div>
-        
+
         <div class="border-b border-gray-200 pb-6">
           <h3 class="text-lg font-medium text-gray-900 mb-4">显示设置</h3>
-          
-          
+
+
           <div class="mb-6">
             <label class="inline-flex items-center">
               <input type="checkbox" id="showLunarGlobal" class="form-checkbox h-4 w-4 text-indigo-600 border-gray-300 rounded focus:ring-indigo-500" checked>
@@ -2950,7 +3171,7 @@ const configPage = `
           </div>
         </div>
 
-        
+
         <div class="border-b border-gray-200 pb-6">
           <h3 class="text-lg font-medium text-gray-900 mb-4">通知设置</h3>
           <div class="mb-6">
@@ -2999,7 +3220,7 @@ const configPage = `
               </a>
             </div>
           </div>
-          
+
           <div id="telegramConfig" class="config-section">
             <h4 class="text-md font-medium text-gray-900 mb-3">Telegram 配置</h4>
             <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
@@ -3018,7 +3239,7 @@ const configPage = `
               </button>
             </div>
           </div>
-          
+
           <div id="notifyxConfig" class="config-section">
             <h4 class="text-md font-medium text-gray-900 mb-3">NotifyX 配置</h4>
             <div class="mb-4">
@@ -3178,13 +3399,14 @@ const configPage = `
       const container = document.getElementById('toast-container');
       const toast = document.createElement('div');
       toast.className = 'toast ' + type;
-      
+
       const icon = type === 'success' ? 'check-circle' :
                    type === 'error' ? 'exclamation-circle' :
                    type === 'warning' ? 'exclamation-triangle' : 'info-circle';
-      
-      toast.innerHTML = '<div class="flex items-center"><i class="fas fa-' + icon + ' mr-2"></i><span>' + message + '</span></div>';
-      
+
+      toast.innerHTML = '<div class="flex items-center"><i class="fas fa-' + icon + ' mr-2"></i><span></span></div>';
+      toast.querySelector('span').textContent = String(message ?? '');
+
       container.appendChild(toast);
       setTimeout(() => toast.classList.add('show'), 100);
       setTimeout(() => {
@@ -3221,7 +3443,7 @@ const configPage = `
         document.getElementById('barkServer').value = config.BARK_SERVER || 'https://api.day.app';
         document.getElementById('barkDeviceKey').value = config.BARK_DEVICE_KEY || '';
         document.getElementById('barkIsArchive').checked = config.BARK_IS_ARCHIVE === 'true';
-        
+
         // 加载农历显示设置
         document.getElementById('showLunarGlobal').checked = config.SHOW_LUNAR === true;
 
@@ -3240,11 +3462,11 @@ const configPage = `
         showToast('加载配置失败，请刷新页面重试', 'error');
       }
     }
-    
+
     // 动态生成时区选项
     function generateTimezoneOptions(selectedTimezone = 'UTC') {
       const timezoneSelect = document.getElementById('timezone');
-      
+
       const timezones = [
         { value: 'UTC', name: '世界标准时间', offset: '+0' },
         { value: 'Asia/Shanghai', name: '中国标准时间', offset: '+8' },
@@ -3265,10 +3487,10 @@ const configPage = `
         { value: 'Australia/Melbourne', name: '墨尔本时间', offset: '+10' },
         { value: 'Pacific/Auckland', name: '奥克兰时间', offset: '+12' }
       ];
-      
+
       // 清空现有选项
       timezoneSelect.innerHTML = '';
-      
+
       // 添加新选项
       timezones.forEach(tz => {
         const option = document.createElement('option');
@@ -3276,11 +3498,11 @@ const configPage = `
         option.textContent = tz.name + '（UTC' + tz.offset + '）';
         timezoneSelect.appendChild(option);
       });
-      
+
       // 设置选中的时区
       timezoneSelect.value = selectedTimezone;
     }
-    
+
     function toggleNotificationConfigs(enabledNotifiers) {
       const telegramConfig = document.getElementById('telegramConfig');
       const notifyxConfig = document.getElementById('notifyxConfig');
@@ -3326,7 +3548,7 @@ const configPage = `
         toggleNotificationConfigs(enabledNotifiers);
       });
     });
-    
+
     document.getElementById('configForm').addEventListener('submit', async (e) => {
       e.preventDefault();
 
@@ -3385,14 +3607,14 @@ const configPage = `
         if (result.success) {
           showToast('配置保存成功', 'success');
           passwordField.value = '';
-          
+
           // 更新全局时区并重新显示时间
           globalTimezone = config.TIMEZONE;
           showSystemTime();
-          
+
           // 标记时区已更新，供其他页面检测
           localStorage.setItem('timezoneUpdated', Date.now().toString());
-          
+
           // 如果当前在订阅列表页面，则自动刷新页面以更新时区显示
           if (window.location.pathname === '/admin') {
             window.location.reload();
@@ -3408,7 +3630,7 @@ const configPage = `
         submitButton.disabled = false;
       }
     });
-    
+
     async function testNotification(type) {
       const buttonId = type === 'telegram' ? 'testTelegramBtn' :
                       type === 'notifyx' ? 'testNotifyXBtn' :
@@ -3517,11 +3739,11 @@ const configPage = `
         button.disabled = false;
       }
     }
-    
+
     document.getElementById('testTelegramBtn').addEventListener('click', () => {
       testNotification('telegram');
     });
-    
+
     document.getElementById('testNotifyXBtn').addEventListener('click', () => {
       testNotification('notifyx');
     });
@@ -3543,10 +3765,10 @@ const configPage = `
     });
 
     window.addEventListener('load', loadConfig);
-    
+
     // 全局时区配置
     let globalTimezone = 'UTC';
-    
+
     // 实时显示系统时间和时区
     async function showSystemTime() {
       try {
@@ -3554,7 +3776,7 @@ const configPage = `
         const response = await fetch('/api/config');
         const config = await response.json();
         globalTimezone = config.TIMEZONE || 'UTC';
-        
+
         // 格式化当前时间
         function formatTime(dt, tz) {
           return dt.toLocaleString('zh-CN', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -3574,7 +3796,7 @@ const configPage = `
             const target = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second'));
             const utc = now.getTime();
             const offset = Math.round((target - utc) / (1000 * 60 * 60));
-            
+
             // 时区中文名称映射
             const timezoneNames = {
               'UTC': '世界标准时间',
@@ -3596,7 +3818,7 @@ const configPage = `
               'Australia/Melbourne': '墨尔本时间',
               'Pacific/Auckland': '奥克兰时间'
             };
-            
+
             const offsetStr = offset >= 0 ? '+' + offset : offset;
             const timezoneName = timezoneNames[tz] || tz;
             return timezoneName + ' (UTC' + offsetStr + ')';
@@ -3617,24 +3839,8 @@ const configPage = `
         update();
         // 每秒刷新
         setInterval(update, 1000);
-        
-        // 定期检查时区变化并重新加载订阅列表（每30秒检查一次）
-        setInterval(async () => {
-          try {
-            const response = await fetch('/api/config');
-            const config = await response.json();
-            const newTimezone = config.TIMEZONE || 'UTC';
-            
-            if (globalTimezone !== newTimezone) {
-              globalTimezone = newTimezone;
-              console.log('时区已更新为:', globalTimezone);
-              // 重新加载订阅列表以更新天数计算
-              loadSubscriptions();
-            }
-          } catch (error) {
-            console.error('检查时区更新失败:', error);
-          }
-        }, 30000);
+
+        // 时区在页面加载时读取；修改配置后刷新页面即可，避免每30秒读取KV。
       } catch (e) {
         // 出错时显示本地时间
         const el = document.getElementById('systemTimeDisplay');
@@ -3699,21 +3905,42 @@ const api = {
     const url = new URL(request.url);
     const path = url.pathname.slice(4);
     const method = request.method;
+    const secureCookie = url.protocol === 'https:' ? '; Secure' : '';
+
+    if (path === '/logout' && (method === 'GET' || method === 'POST')) {
+      return new Response('', {
+        status: 302,
+        headers: {
+          'Location': '/',
+          'Set-Cookie': 'token=; HttpOnly; Path=/; SameSite=Strict' + secureCookie + '; Max-Age=0'
+        }
+      });
+    }
 
     const config = await getConfig(env);
 
     if (path === '/login' && method === 'POST') {
       const body = await request.json();
 
-      if (body.username === config.ADMIN_USERNAME && body.password === config.ADMIN_PASSWORD) {
-        const token = await generateJWT(body.username, config.JWT_SECRET);
+      const passwordValid = body.username === config.ADMIN_USERNAME && await verifyPassword(body.password, config.ADMIN_PASSWORD);
+      if (passwordValid) {
+        if (!isPasswordHash(config.ADMIN_PASSWORD)) {
+          try {
+            const migratedConfig = { ...config, ADMIN_PASSWORD: await hashPassword(body.password) };
+            await env.SUBSCRIPTIONS_KV.put('config', JSON.stringify(migratedConfig));
+            configCache = { value: null, expiresAt: 0 };
+          } catch (migrationError) {
+            console.error('[安全] 管理员密码迁移失败:', migrationError);
+          }
+        }
 
+        const token = await generateJWT(body.username, config.JWT_SECRET);
         return new Response(
           JSON.stringify({ success: true }),
           {
             headers: {
               'Content-Type': 'application/json',
-              'Set-Cookie': 'token=' + token + '; HttpOnly; Path=/; SameSite=Strict; Max-Age=86400'
+              'Set-Cookie': 'token=' + token + '; HttpOnly; Path=/; SameSite=Strict' + secureCookie + '; Max-Age=86400'
             }
           }
         );
@@ -3725,20 +3952,23 @@ const api = {
       }
     }
 
-    if (path === '/logout' && (method === 'GET' || method === 'POST')) {
-      return new Response('', {
-        status: 302,
-        headers: {
-          'Location': '/',
-          'Set-Cookie': 'token=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0'
-        }
-      });
-    }
-
     const token = getCookieValue(request.headers.get('Cookie'), 'token');
     const user = token ? await verifyJWT(token, config.JWT_SECRET) : null;
+    const notifyPathMatch = path.match(/^\/notify\/([^/]+)$/);
+    const configuredNotifyToken = env.NOTIFY_API_TOKEN || config.NOTIFY_API_TOKEN || '';
+    let notifyApiAuthorized = false;
+    if (method === 'POST' && notifyPathMatch && configuredNotifyToken) {
+      try {
+        notifyApiAuthorized = constantTimeStringEqual(
+          decodeURIComponent(notifyPathMatch[1]),
+          configuredNotifyToken
+        );
+      } catch (error) {
+        notifyApiAuthorized = false;
+      }
+    }
 
-    if (!user && path !== '/login') {
+    if (!user && path !== '/login' && !notifyApiAuthorized) {
       return new Response(
         JSON.stringify({ success: false, message: '未授权访问' }),
         { status: 401, headers: { 'Content-Type': 'application/json' } }
@@ -3747,7 +3977,7 @@ const api = {
 
     if (path === '/config') {
       if (method === 'GET') {
-        const { JWT_SECRET, ADMIN_PASSWORD, ...safeConfig } = config;
+        const { JWT_SECRET, ADMIN_PASSWORD, NOTIFY_API_TOKEN, ...safeConfig } = config;
         return new Response(
           JSON.stringify(safeConfig),
           { headers: { 'Content-Type': 'application/json' } }
@@ -3785,7 +4015,7 @@ const api = {
           };
 
           if (newConfig.ADMIN_PASSWORD) {
-            updatedConfig.ADMIN_PASSWORD = newConfig.ADMIN_PASSWORD;
+            updatedConfig.ADMIN_PASSWORD = await hashPassword(newConfig.ADMIN_PASSWORD);
           }
 
           // 确保JWT_SECRET存在且安全
@@ -3795,6 +4025,7 @@ const api = {
           }
 
           await env.SUBSCRIPTIONS_KV.put('config', JSON.stringify(updatedConfig));
+          configCache = { value: null, expiresAt: 0 };
 
           return new Response(
             JSON.stringify({ success: true }),
@@ -3955,6 +4186,12 @@ const api = {
 
       if (method === 'GET') {
         const subscription = await getSubscription(id, env);
+        if (!subscription) {
+          return new Response(
+            JSON.stringify({ success: false, message: '订阅不存在' }),
+            { status: 404, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
 
         return new Response(
           JSON.stringify(subscription),
@@ -3990,23 +4227,29 @@ const api = {
 
     // 处理第三方通知API
     if (path.startsWith('/notify/')) {
-      const code = path.split('/')[2];
       if (method === 'POST') {
         try {
-          const body = await request.json();
-          const title = body.title || '第三方通知';
-          const content = body.content || '';
-
-          if (!content) {
+          if (!notifyPathMatch) {
             return new Response(
-              JSON.stringify({ message: '缺少必填参数 content' }),
+              JSON.stringify({ message: '通知地址格式无效' }),
+              { status: 404, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+
+          const body = await request.json();
+          if (!body || typeof body.content !== 'string' || !body.content.trim() || body.content.length > 10000) {
+            return new Response(
+              JSON.stringify({ message: 'content 必须是 1-10000 个字符的非空字符串' }),
               { status: 400, headers: { 'Content-Type': 'application/json' } }
             );
           }
 
-          const config = await getConfig(env);
+          const title = typeof body.title === 'string' && body.title.trim()
+            ? body.title.trim().slice(0, 200)
+            : '第三方通知';
+          const content = body.content.trim();
 
-          // 使用多渠道发送通知
+
           await sendNotificationToAllChannels(title, content, config, '[第三方API]');
 
           return new Response(
@@ -4045,16 +4288,106 @@ const api = {
 
 // 工具函数
 function generateRandomSecret() {
-  // 生成一个64字符的随机密钥
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*';
-  let result = '';
-  for (let i = 0; i < 64; i++) {
-    result += chars.charAt(Math.floor(Math.random() * chars.length));
+  const bytes = new Uint8Array(48);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+
+function base64UrlEncode(bytes) {
+  let binary = '';
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
   }
-  return result;
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64UrlDecode(value) {
+  const base64 = value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - value.length % 4) % 4);
+  const binary = atob(base64);
+  return Uint8Array.from(binary, character => character.charCodeAt(0));
+}
+
+function isPasswordHash(value) {
+  return typeof value === 'string' && value.startsWith('pbkdf2-sha256$');
+}
+
+async function hashPassword(password) {
+  const iterations = 20000;
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const passwordKey = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(String(password ?? '')),
+    { name: 'PBKDF2' },
+    false,
+    ['deriveBits']
+  );
+  const derivedBits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
+    passwordKey,
+    256
+  );
+  return 'pbkdf2-sha256$' + iterations + '$' + base64UrlEncode(salt) + '$' + base64UrlEncode(new Uint8Array(derivedBits));
+}
+
+function constantTimeEqual(left, right) {
+  if (left.length !== right.length) {
+    return false;
+  }
+  let difference = 0;
+  for (let index = 0; index < left.length; index++) {
+    difference |= left[index] ^ right[index];
+  }
+  return difference === 0;
+}
+
+function constantTimeStringEqual(left, right) {
+  return constantTimeEqual(
+    new TextEncoder().encode(String(left ?? '')),
+    new TextEncoder().encode(String(right ?? ''))
+  );
+}
+
+async function verifyPassword(password, storedPassword) {
+  if (!isPasswordHash(storedPassword)) {
+    return String(password ?? '') === String(storedPassword ?? '');
+  }
+
+  try {
+    const [scheme, iterationsText, saltText, hashText] = storedPassword.split('$');
+    const iterations = Number(iterationsText);
+    if (scheme !== 'pbkdf2-sha256' || !Number.isSafeInteger(iterations) || iterations <= 0 || !saltText || !hashText) {
+      return false;
+    }
+
+    const salt = base64UrlDecode(saltText);
+    const expectedHash = base64UrlDecode(hashText);
+    const passwordKey = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(String(password ?? '')),
+      { name: 'PBKDF2' },
+      false,
+      ['deriveBits']
+    );
+    const derivedBits = await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
+      passwordKey,
+      expectedHash.length * 8
+    );
+    return constantTimeEqual(new Uint8Array(derivedBits), expectedHash);
+  } catch (error) {
+    console.error('[安全] 密码校验失败:', error);
+    return false;
+  }
 }
 
 async function getConfig(env) {
+  const now = Date.now();
+  if (configCache.value && configCache.expiresAt > now) {
+    return configCache.value;
+  }
+
   try {
     if (!env.SUBSCRIPTIONS_KV) {
       console.error('[配置] KV存储未绑定');
@@ -4097,6 +4430,7 @@ async function getConfig(env) {
       EMAIL_FROM: config.EMAIL_FROM || '',
       EMAIL_FROM_NAME: config.EMAIL_FROM_NAME || '',
       EMAIL_TO: config.EMAIL_TO || '',
+      NOTIFY_API_TOKEN: config.NOTIFY_API_TOKEN || '',
       BARK_DEVICE_KEY: config.BARK_DEVICE_KEY || '',
       BARK_SERVER: config.BARK_SERVER || 'https://api.day.app',
       BARK_IS_ARCHIVE: config.BARK_IS_ARCHIVE || 'false',
@@ -4105,40 +4439,17 @@ async function getConfig(env) {
     };
 
     console.log('[配置] 最终配置用户名:', finalConfig.ADMIN_USERNAME);
+    configCache = { value: finalConfig, expiresAt: Date.now() + WORKER_CACHE_TTL_MS };
     return finalConfig;
   } catch (error) {
     console.error('[配置] 获取配置失败:', error);
-    const defaultJwtSecret = generateRandomSecret();
-
-    return {
-      ADMIN_USERNAME: 'admin',
-      ADMIN_PASSWORD: 'password',
-      JWT_SECRET: defaultJwtSecret,
-      TG_BOT_TOKEN: '',
-      TG_CHAT_ID: '',
-      NOTIFYX_API_KEY: '',
-      WEBHOOK_URL: '',
-      WEBHOOK_METHOD: 'POST',
-      WEBHOOK_HEADERS: '',
-      WEBHOOK_TEMPLATE: '',
-      SHOW_LUNAR: true,
-      WECHATBOT_WEBHOOK: '',
-      WECHATBOT_MSG_TYPE: 'text',
-      WECHATBOT_AT_MOBILES: '',
-      WECHATBOT_AT_ALL: 'false',
-      RESEND_API_KEY: '',
-      EMAIL_FROM: '',
-      EMAIL_FROM_NAME: '',
-      EMAIL_TO: '',
-      ENABLED_NOTIFIERS: ['notifyx'],
-      TIMEZONE: 'UTC' // 新增时区字段
-    };
+    throw error;
   }
 }
 
 async function generateJWT(username, secret) {
   const header = { alg: 'HS256', typ: 'JWT' };
-  const payload = { username, iat: Math.floor(Date.now() / 1000) };
+  const payload = { username, iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 86400 };
 
   const headerBase64 = btoa(JSON.stringify(header));
   const payloadBase64 = btoa(JSON.stringify(payload));
@@ -4172,6 +4483,14 @@ async function verifyJWT(token, secret) {
     }
 
     const payload = JSON.parse(atob(payloadBase64));
+    const now = Math.floor(Date.now() / 1000);
+    const expiresAt = Number.isFinite(payload.exp)
+      ? payload.exp
+      : (Number.isFinite(payload.iat) ? payload.iat + 86400 : 0);
+    if (expiresAt <= now) {
+      console.log('[JWT] Token已过期或缺少有效过期时间');
+      return null;
+    }
     console.log('[JWT] 验证成功，用户:', payload.username);
     return payload;
   } catch (error) {
@@ -4180,90 +4499,166 @@ async function verifyJWT(token, secret) {
   }
 }
 
+const SUBSCRIPTION_RECORD_PREFIX = 'subscription:';
+const SUBSCRIPTION_STORAGE_VERSION_KEY = 'subscriptions:storage-version';
+const SUBSCRIPTION_STORAGE_VERSION = '2';
+
+function getSubscriptionRecordKey(id) {
+  return SUBSCRIPTION_RECORD_PREFIX + encodeURIComponent(String(id));
+}
+
+async function listSubscriptionRecords(env) {
+  const records = [];
+  let cursor;
+  do {
+    const options = { prefix: SUBSCRIPTION_RECORD_PREFIX };
+    if (cursor) {
+      options.cursor = cursor;
+    }
+    const page = await env.SUBSCRIPTIONS_KV.list(options);
+    const pageRecords = await Promise.all(page.keys.map(async key => {
+      const data = await env.SUBSCRIPTIONS_KV.get(key.name);
+      if (!data) {
+        return null;
+      }
+      try {
+        return normalizeSubscriptionDates(JSON.parse(data));
+      } catch (error) {
+        console.error('[订阅] 跳过格式无效的订阅记录:', key.name, error);
+        return null;
+      }
+    }));
+    records.push(...pageRecords.filter(Boolean));
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+
+  return records;
+}
+
+async function putSubscriptionRecord(subscription, env) {
+  const normalized = normalizeSubscriptionDates(subscription);
+  await env.SUBSCRIPTIONS_KV.put(
+    getSubscriptionRecordKey(normalized.id),
+    JSON.stringify(normalized)
+  );
+  subscriptionsCache = { value: null, expiresAt: 0 };
+}
+
+async function deleteSubscriptionRecord(id, env) {
+  await env.SUBSCRIPTIONS_KV.delete(getSubscriptionRecordKey(id));
+  subscriptionsCache = { value: null, expiresAt: 0 };
+}
+
 async function getAllSubscriptions(env) {
+  const now = Date.now();
+  if (subscriptionsCache.value && subscriptionsCache.expiresAt > now) {
+    return subscriptionsCache.value;
+  }
+
   try {
-    const data = await env.SUBSCRIPTIONS_KV.get('subscriptions');
-    return data ? JSON.parse(data) : [];
+    const storageVersion = await env.SUBSCRIPTIONS_KV.get(SUBSCRIPTION_STORAGE_VERSION_KEY);
+    if (storageVersion === SUBSCRIPTION_STORAGE_VERSION) {
+      const records = await listSubscriptionRecords(env);
+      subscriptionsCache = { value: records, expiresAt: Date.now() + WORKER_CACHE_TTL_MS };
+      return records;
+    }
+
+    const [recordSubscriptions, legacyData] = await Promise.all([
+      listSubscriptionRecords(env),
+      env.SUBSCRIPTIONS_KV.get('subscriptions')
+    ]);
+    const legacySubscriptions = legacyData ? JSON.parse(legacyData) : [];
+    if (!Array.isArray(legacySubscriptions)) {
+      throw new Error('旧版订阅数据格式无效');
+    }
+
+    const merged = new Map();
+    for (const subscription of legacySubscriptions) {
+      const normalized = normalizeSubscriptionDates(subscription);
+      merged.set(String(normalized.id), normalized);
+    }
+    for (const subscription of recordSubscriptions) {
+      merged.set(String(subscription.id), subscription);
+    }
+
+    const migratedSubscriptions = Array.from(merged.values());
+    await Promise.all(migratedSubscriptions.map(subscription => putSubscriptionRecord(subscription, env)));
+    await env.SUBSCRIPTIONS_KV.put(SUBSCRIPTION_STORAGE_VERSION_KEY, SUBSCRIPTION_STORAGE_VERSION);
+    subscriptionsCache = { value: migratedSubscriptions, expiresAt: Date.now() + WORKER_CACHE_TTL_MS };
+    return migratedSubscriptions;
   } catch (error) {
-    return [];
+    console.error('[订阅] 读取订阅数据失败:', error);
+    throw error;
   }
 }
 
 async function getSubscription(id, env) {
+  if (subscriptionsCache.value && subscriptionsCache.expiresAt > Date.now()) {
+    return subscriptionsCache.value.find(subscription => subscription.id === id);
+  }
+
+  const storageVersion = await env.SUBSCRIPTIONS_KV.get(SUBSCRIPTION_STORAGE_VERSION_KEY);
+  if (storageVersion === SUBSCRIPTION_STORAGE_VERSION) {
+    const data = await env.SUBSCRIPTIONS_KV.get(getSubscriptionRecordKey(id));
+    return data ? normalizeSubscriptionDates(JSON.parse(data)) : null;
+  }
+
   const subscriptions = await getAllSubscriptions(env);
-  return subscriptions.find(s => s.id === id);
+  return subscriptions.find(subscription => subscription.id === id);
 }
 
 // 2. 修改 createSubscription，支持 useLunar 字段
 async function createSubscription(subscription, env) {
   try {
     const subscriptions = await getAllSubscriptions(env);
-
-    if (!subscription.name || !subscription.expiryDate) {
+    if (!subscription || typeof subscription !== 'object' || !subscription.name || !subscription.expiryDate) {
       return { success: false, message: '缺少必填字段' };
     }
 
-    let expiryDate = new Date(subscription.expiryDate);
     const config = await getConfig(env);
     const timezone = config?.TIMEZONE || 'UTC';
-    const currentTime = getCurrentTimeInTimezone(timezone);
-    
+    const todayKey = getTodayDateKey(timezone);
+    let expiryDateKey = normalizeDateOnly(subscription.expiryDate);
+    const isAutoRenew = subscription.autoRenew !== false && subscription.autoRenew !== 'false';
+    const useLunar = subscription.useLunar === true || subscription.useLunar === 'true';
 
-    let useLunar = !!subscription.useLunar;
     if (useLunar) {
-      let lunar = lunarCalendar.solar2lunar(
-        expiryDate.getFullYear(),
-        expiryDate.getMonth() + 1,
-        expiryDate.getDate()
-      );
-      
-      if (lunar && subscription.periodValue && subscription.periodUnit) {
-        // 如果到期日<=今天，自动推算到下一个周期
-        while (expiryDate <= currentTime) {
-          lunar = lunarBiz.addLunarPeriod(lunar, subscription.periodValue, subscription.periodUnit);
-          const solar = lunarBiz.lunar2solar(lunar);
-          expiryDate = new Date(solar.year, solar.month - 1, solar.day);
-        }
-        subscription.expiryDate = expiryDate.toISOString();
+      const { year, month, day } = parseDateKey(expiryDateKey);
+      if (!lunarCalendar.solar2lunar(year, month, day)) {
+        return { success: false, message: '农历日期超出支持范围（1900-2100年）' };
       }
-    } else {
-      if (expiryDate < currentTime && subscription.periodValue && subscription.periodUnit) {
-        while (expiryDate < currentTime) {
-          if (subscription.periodUnit === 'day') {
-            expiryDate.setDate(expiryDate.getDate() + subscription.periodValue);
-          } else if (subscription.periodUnit === 'month') {
-            expiryDate.setMonth(expiryDate.getMonth() + subscription.periodValue);
-          } else if (subscription.periodUnit === 'year') {
-            expiryDate.setFullYear(expiryDate.getFullYear() + subscription.periodValue);
-          }
+      while (getDateKeyDifference(expiryDateKey, todayKey) < 0 && hasValidPeriod(subscription.periodValue, subscription.periodUnit) && isAutoRenew) {
+        expiryDateKey = addLunarDateKey(expiryDateKey, subscription.periodValue, subscription.periodUnit);
+        if (!expiryDateKey) {
+          return { success: false, message: '无法计算农历到期日期' };
         }
-        subscription.expiryDate = expiryDate.toISOString();
+      }
+    } else if (hasValidPeriod(subscription.periodValue, subscription.periodUnit) && isAutoRenew) {
+      while (getDateKeyDifference(expiryDateKey, todayKey) < 0) {
+        expiryDateKey = addGregorianDateKey(expiryDateKey, subscription.periodValue, subscription.periodUnit);
       }
     }
 
     const newSubscription = {
-      id: Date.now().toString(), // 前端使用本地时间戳
-      name: subscription.name,
+      id: typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Date.now().toString(),
+      name: String(subscription.name).trim(),
       customType: subscription.customType || '',
-      startDate: subscription.startDate || null,
-      expiryDate: subscription.expiryDate,
+      startDate: subscription.startDate ? normalizeDateOnly(subscription.startDate) : null,
+      expiryDate: expiryDateKey,
       periodValue: subscription.periodValue || 1,
       periodUnit: subscription.periodUnit || 'month',
       reminderDays: subscription.reminderDays !== undefined ? subscription.reminderDays : 7,
       notes: subscription.notes || '',
-      isActive: subscription.isActive !== false,
-      autoRenew: subscription.autoRenew !== false,
-      useLunar: useLunar, // 新增
+      isActive: subscription.isActive !== false && subscription.isActive !== 'false',
+      autoRenew: isAutoRenew,
+      useLunar,
       createdAt: new Date().toISOString()
     };
 
-    subscriptions.push(newSubscription);
-
-    await env.SUBSCRIPTIONS_KV.put('subscriptions', JSON.stringify(subscriptions));
-
+    await putSubscriptionRecord(newSubscription, env);
     return { success: true, subscription: newSubscription };
   } catch (error) {
-    console.error("创建订阅异常：", error && error.stack ? error.stack : error);
+    console.error('创建订阅异常：', error && error.stack ? error.stack : error);
     return { success: false, message: error && error.message ? error.message : '创建订阅失败' };
   }
 }
@@ -4272,76 +4667,66 @@ async function createSubscription(subscription, env) {
 async function updateSubscription(id, subscription, env) {
   try {
     const subscriptions = await getAllSubscriptions(env);
-    const index = subscriptions.findIndex(s => s.id === id);
-
+    const index = subscriptions.findIndex(item => item.id === id);
     if (index === -1) {
       return { success: false, message: '订阅不存在' };
     }
-
-    if (!subscription.name || !subscription.expiryDate) {
+    if (!subscription || typeof subscription !== 'object' || !subscription.name || !subscription.expiryDate) {
       return { success: false, message: '缺少必填字段' };
     }
 
-    let expiryDate = new Date(subscription.expiryDate);
+    const existing = subscriptions[index];
     const config = await getConfig(env);
     const timezone = config?.TIMEZONE || 'UTC';
-    const currentTime = getCurrentTimeInTimezone(timezone);
+    const todayKey = getTodayDateKey(timezone);
+    let expiryDateKey = normalizeDateOnly(subscription.expiryDate);
+    const isAutoRenew = subscription.autoRenew !== undefined
+      ? subscription.autoRenew !== false && subscription.autoRenew !== 'false'
+      : existing.autoRenew !== false;
+    const useLunar = subscription.useLunar !== undefined
+      ? subscription.useLunar === true || subscription.useLunar === 'true'
+      : !!existing.useLunar;
+    const periodValue = subscription.periodValue || existing.periodValue || 1;
+    const periodUnit = subscription.periodUnit || existing.periodUnit || 'month';
 
-let useLunar = !!subscription.useLunar;
-if (useLunar) {
-  let lunar = lunarCalendar.solar2lunar(
-    expiryDate.getFullYear(),
-    expiryDate.getMonth() + 1,
-    expiryDate.getDate()
-  );
-  if (!lunar) {
-    return { success: false, message: '农历日期超出支持范围（1900-2100年）' };
-  }
-  if (lunar && expiryDate < currentTime && subscription.periodValue && subscription.periodUnit) {
-    // 新增：循环加周期，直到 expiryDate > currentTime
-    do {
-      lunar = lunarBiz.addLunarPeriod(lunar, subscription.periodValue, subscription.periodUnit);
-      const solar = lunarBiz.lunar2solar(lunar);
-      expiryDate = new Date(solar.year, solar.month - 1, solar.day);
-    } while (expiryDate < currentTime);
-    subscription.expiryDate = expiryDate.toISOString();
-  }
-} else {
-      if (expiryDate < currentTime && subscription.periodValue && subscription.periodUnit) {
-        while (expiryDate < currentTime) {
-          if (subscription.periodUnit === 'day') {
-            expiryDate.setDate(expiryDate.getDate() + subscription.periodValue);
-          } else if (subscription.periodUnit === 'month') {
-            expiryDate.setMonth(expiryDate.getMonth() + subscription.periodValue);
-          } else if (subscription.periodUnit === 'year') {
-            expiryDate.setFullYear(expiryDate.getFullYear() + subscription.periodValue);
-          }
+    if (useLunar) {
+      const { year, month, day } = parseDateKey(expiryDateKey);
+      if (!lunarCalendar.solar2lunar(year, month, day)) {
+        return { success: false, message: '农历日期超出支持范围（1900-2100年）' };
+      }
+      while (getDateKeyDifference(expiryDateKey, todayKey) < 0 && hasValidPeriod(periodValue, periodUnit) && isAutoRenew) {
+        expiryDateKey = addLunarDateKey(expiryDateKey, periodValue, periodUnit);
+        if (!expiryDateKey) {
+          return { success: false, message: '无法计算农历到期日期' };
         }
-        subscription.expiryDate = expiryDate.toISOString();
+      }
+    } else if (hasValidPeriod(periodValue, periodUnit) && isAutoRenew) {
+      while (getDateKeyDifference(expiryDateKey, todayKey) < 0) {
+        expiryDateKey = addGregorianDateKey(expiryDateKey, periodValue, periodUnit);
       }
     }
 
     subscriptions[index] = {
-      ...subscriptions[index],
-      name: subscription.name,
-      customType: subscription.customType || subscriptions[index].customType || '',
-      startDate: subscription.startDate || subscriptions[index].startDate,
-      expiryDate: subscription.expiryDate,
-      periodValue: subscription.periodValue || subscriptions[index].periodValue || 1,
-      periodUnit: subscription.periodUnit || subscriptions[index].periodUnit || 'month',
-      reminderDays: subscription.reminderDays !== undefined ? subscription.reminderDays : (subscriptions[index].reminderDays !== undefined ? subscriptions[index].reminderDays : 7),
+      ...existing,
+      name: String(subscription.name).trim(),
+      customType: subscription.customType || existing.customType || '',
+      startDate: subscription.startDate ? normalizeDateOnly(subscription.startDate) : (existing.startDate || null),
+      expiryDate: expiryDateKey,
+      periodValue,
+      periodUnit,
+      reminderDays: subscription.reminderDays !== undefined ? subscription.reminderDays : (existing.reminderDays !== undefined ? existing.reminderDays : 7),
       notes: subscription.notes || '',
-      isActive: subscription.isActive !== undefined ? subscription.isActive : subscriptions[index].isActive,
-      autoRenew: subscription.autoRenew !== undefined ? subscription.autoRenew : (subscriptions[index].autoRenew !== undefined ? subscriptions[index].autoRenew : true),
-      useLunar: useLunar, // 新增
+      isActive: subscription.isActive !== undefined ? subscription.isActive !== false && subscription.isActive !== 'false' : existing.isActive,
+      autoRenew: isAutoRenew,
+      useLunar,
       updatedAt: new Date().toISOString()
     };
 
-    await env.SUBSCRIPTIONS_KV.put('subscriptions', JSON.stringify(subscriptions));
-
+    await putSubscriptionRecord(subscriptions[index], env);
     return { success: true, subscription: subscriptions[index] };
   } catch (error) {
-    return { success: false, message: '更新订阅失败' };
+    console.error('更新订阅异常：', error && error.stack ? error.stack : error);
+    return { success: false, message: error && error.message ? error.message : '更新订阅失败' };
   }
 }
 
@@ -4354,7 +4739,7 @@ async function deleteSubscription(id, env) {
       return { success: false, message: '订阅不存在' };
     }
 
-    await env.SUBSCRIPTIONS_KV.put('subscriptions', JSON.stringify(filteredSubscriptions));
+    await deleteSubscriptionRecord(id, env);
 
     return { success: true };
   } catch (error) {
@@ -4377,7 +4762,7 @@ async function toggleSubscriptionStatus(id, isActive, env) {
       updatedAt: new Date().toISOString()
     };
 
-    await env.SUBSCRIPTIONS_KV.put('subscriptions', JSON.stringify(subscriptions));
+    await putSubscriptionRecord(subscriptions[index], env);
 
     return { success: true, subscription: subscriptions[index] };
   } catch (error) {
@@ -4397,24 +4782,24 @@ async function testSingleSubscriptionNotification(id, env) {
 
     // 检查是否显示农历（从配置中获取，默认不显示）
     const showLunar = config.SHOW_LUNAR === true;
+    const timezone = config?.TIMEZONE || 'UTC';
+    const expiryDateKey = normalizeDateOnly(subscription.expiryDate);
     let lunarExpiryText = '';
 
     if (showLunar) {
-      // 计算农历日期
-      const expiryDateObj = new Date(subscription.expiryDate);
-      const lunarExpiry = lunarCalendar.solar2lunar(expiryDateObj.getFullYear(), expiryDateObj.getMonth() + 1, expiryDateObj.getDate());
+      const { year, month, day } = parseDateKey(expiryDateKey);
+      const lunarExpiry = lunarCalendar.solar2lunar(year, month, day);
       lunarExpiryText = lunarExpiry ? ` (农历: ${lunarExpiry.fullStr})` : '';
     }
 
     // 格式化到期日期（使用所选时区）
-    const timezone = config?.TIMEZONE || 'UTC';
-    const formattedExpiryDate = formatTimeInTimezone(new Date(subscription.expiryDate), timezone, 'date');
+    const formattedExpiryDate = formatDateKeyForDisplay(expiryDateKey, timezone);
     const currentTime = formatTimeInTimezone(new Date(), timezone, 'datetime');
-    
+
     // 获取日历类型和自动续期状态
     const calendarType = subscription.useLunar ? '农历' : '公历';
-    const autoRenewText = subscription.autoRenew ? '是' : '否';
-    
+    const autoRenewText = subscription.autoRenew !== false ? '是' : '否';
+
     const commonContent = `**订阅详情**
 类型: ${subscription.customType || '其他'}
 日历类型: ${calendarType}
@@ -4442,7 +4827,7 @@ async function sendWebhookNotification(title, content, config) {
       return false;
     }
 
-    console.log('[企业微信应用通知] 开始发送通知到: ' + config.WEBHOOK_URL);
+    console.log('[企业微信应用通知] 开始发送通知');
 
     let requestBody;
     let headers = { 'Content-Type': 'application/json' };
@@ -4488,12 +4873,6 @@ async function sendWebhookNotification(title, content, config) {
   }
 }
 
-async function sendWeComNotification(message, config) {
-    // This is a placeholder. In a real scenario, you would implement the WeCom notification logic here.
-    console.log("[企业微信] 通知功能未实现");
-    return { success: false, message: "企业微信通知功能未实现" };
-}
-
 async function sendWechatBotNotification(title, content, config) {
   try {
     if (!config.WECHATBOT_WEBHOOK) {
@@ -4501,7 +4880,7 @@ async function sendWechatBotNotification(title, content, config) {
       return false;
     }
 
-    console.log('[企业微信机器人] 开始发送通知到: ' + config.WECHATBOT_WEBHOOK);
+    console.log('[企业微信机器人] 开始发送通知');
 
     // 构建消息内容
     let messageData;
@@ -4591,14 +4970,14 @@ function formatNotificationContent(subscriptions, config) {
     const typeText = sub.customType || '其他';
     const periodText = (sub.periodValue && sub.periodUnit) ? `(周期: ${sub.periodValue} ${ { day: '天', month: '月', year: '年' }[sub.periodUnit] || sub.periodUnit})` : '';
 
-    // 格式化到期日期（使用所选时区）
-    const expiryDateObj = new Date(sub.expiryDate);
-    const formattedExpiryDate = formatTimeInTimezone(expiryDateObj, timezone, 'date');
-    
+    const expiryDateKey = normalizeDateOnly(sub.expiryDate);
+    const formattedExpiryDate = formatDateKeyForDisplay(expiryDateKey, timezone);
+
     // 农历日期
     let lunarExpiryText = '';
     if (showLunar) {
-      const lunarExpiry = lunarCalendar.solar2lunar(expiryDateObj.getFullYear(), expiryDateObj.getMonth() + 1, expiryDateObj.getDate());
+      const { year, month, day } = parseDateKey(expiryDateKey);
+      const lunarExpiry = lunarCalendar.solar2lunar(year, month, day);
       lunarExpiryText = lunarExpiry ? `\n农历日期: ${lunarExpiry.fullStr}` : '';
     }
 
@@ -4618,8 +4997,8 @@ function formatNotificationContent(subscriptions, config) {
 
     // 获取日历类型和自动续期状态
     const calendarType = sub.useLunar ? '农历' : '公历';
-    const autoRenewText = sub.autoRenew ? '是' : '否';
-    
+    const autoRenewText = sub.autoRenew !== false ? '是' : '否';
+
     // 构建格式化的通知内容
     const subscriptionContent = `${statusEmoji} **${sub.name}**
 类型: ${typeText} ${periodText}
@@ -4629,8 +5008,8 @@ function formatNotificationContent(subscriptions, config) {
 到期状态: ${statusText}`;
 
     // 添加备注
-    let finalContent = sub.notes ? 
-      subscriptionContent + `\n备注: ${sub.notes}` : 
+    let finalContent = sub.notes ?
+      subscriptionContent + `\n备注: ${sub.notes}` :
       subscriptionContent;
 
     content += finalContent + '\n\n';
@@ -4668,11 +5047,6 @@ async function sendNotificationToAllChannels(title, commonContent, config, logPr
         const wechatbotContent = commonContent.replace(/(\**|\*|##|#|`)/g, '');
         const success = await sendWechatBotNotification(title, wechatbotContent, config);
         console.log(`${logPrefix} 发送企业微信机器人通知 ${success ? '成功' : '失败'}`);
-    }
-    if (config.ENABLED_NOTIFIERS.includes('weixin')) {
-        const weixinContent = `【${title}】\n\n${commonContent.replace(/(\**|\*|##|#|`)/g, '')}`;
-        const result = await sendWeComNotification(weixinContent, config);
-        console.log(`${logPrefix} 发送企业微信通知 ${result.success ? '成功' : '失败'}. ${result.message}`);
     }
     if (config.ENABLED_NOTIFIERS.includes('email')) {
         const emailContent = commonContent.replace(/(\**|\*|##|#|`)/g, '');
@@ -4751,7 +5125,7 @@ async function sendBarkNotification(title, content, config) {
       return false;
     }
 
-    console.log('[Bark] 开始发送通知到设备: ' + config.BARK_DEVICE_KEY);
+    console.log('[Bark] 开始发送通知');
 
     const serverUrl = config.BARK_SERVER || 'https://api.day.app';
     const url = serverUrl + '/push';
@@ -4776,7 +5150,7 @@ async function sendBarkNotification(title, content, config) {
 
     const result = await response.json();
     console.log('[Bark] 发送结果:', result);
-    
+
     // Bark API返回code为200表示成功
     return result.code === 200;
   } catch (error) {
@@ -4794,6 +5168,9 @@ async function sendEmailNotification(title, content, config) {
 
     console.log('[邮件通知] 开始发送邮件到: ' + config.EMAIL_TO);
 
+    const safeTitle = escapeHtml(title);
+    const safeContent = escapeHtml(content).replace(/\n/g, '<br>');
+
     // 生成HTML邮件内容
     const htmlContent = `
 <!DOCTYPE html>
@@ -4801,7 +5178,7 @@ async function sendEmailNotification(title, content, config) {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${title}</title>
+    <title>${safeTitle}</title>
     <style>
         body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; margin: 0; padding: 0; background-color: #f5f5f5; }
         .container { max-width: 600px; margin: 0 auto; background-color: #ffffff; }
@@ -4818,11 +5195,11 @@ async function sendEmailNotification(title, content, config) {
 <body>
     <div class="container">
         <div class="header">
-            <h1>📅 ${title}</h1>
+            <h1>📅 ${safeTitle}</h1>
         </div>
         <div class="content">
             <div class="highlight">
-                ${content.replace(/\n/g, '<br>')}
+                ${safeContent}
             </div>
             <p>此邮件由订阅管理系统自动发送，请及时处理相关订阅事务。</p>
         </div>
@@ -4876,233 +5253,78 @@ async function sendNotification(title, content, description, config) {
   }
 }
 
-// 4. 修改定时任务 checkExpiringSubscriptions，支持农历周期自动续订和农历提醒
+// 定时任务：按配置时区检查提醒，并将订阅记录逐条写入 KV。
 async function checkExpiringSubscriptions(env) {
   try {
     const config = await getConfig(env);
     const timezone = config?.TIMEZONE || 'UTC';
-    const currentTime = getCurrentTimeInTimezone(timezone);
-    console.log('[定时任务] 开始检查即将到期的订阅 UTC: ' + new Date().toISOString() + ', ' + timezone + ': ' + currentTime.toLocaleString('zh-CN', {timeZone: timezone}));
+    const todayKey = getTodayDateKey(timezone);
+    console.log('[定时任务] 开始检查订阅，UTC: ' + new Date().toISOString() + '，时区日期: ' + todayKey);
 
     const subscriptions = await getAllSubscriptions(env);
     console.log('[定时任务] 共找到 ' + subscriptions.length + ' 个订阅');
     const expiringSubscriptions = [];
     const updatedSubscriptions = [];
-    let hasUpdates = false;
 
-for (const subscription of subscriptions) {
-  if (subscription.isActive === false) {
-    console.log('[定时任务] 订阅 "' + subscription.name + '" 已停用，跳过');
-    continue;
-  }
-
-  let daysDiff;
-  if (subscription.useLunar) {
-    const expiryDate = new Date(subscription.expiryDate);
-    let lunar = lunarCalendar.solar2lunar(
-      expiryDate.getFullYear(),
-      expiryDate.getMonth() + 1,
-      expiryDate.getDate()
-    );
-    // 使用与前端一致的计算逻辑：基于时区日期的午夜时间
-    const solar = lunarBiz.lunar2solar(lunar);
-    const lunarDate = new Date(solar.year, solar.month - 1, solar.day);
-    
-    const currentDtf = new Intl.DateTimeFormat('en-US', {
-      timeZone: timezone,
-      hour12: false,
-      year: 'numeric', month: '2-digit', day: '2-digit'
-    });
-    const currentParts = currentDtf.formatToParts(currentTime);
-    const getCurrent = type => Number(currentParts.find(x => x.type === type).value);
-    const currentDateInTimezone = Date.UTC(getCurrent('year'), getCurrent('month') - 1, getCurrent('day'), 0, 0, 0);
-    
-    const lunarDtf = new Intl.DateTimeFormat('en-US', {
-      timeZone: timezone,
-      hour12: false,
-      year: 'numeric', month: '2-digit', day: '2-digit'
-    });
-    const lunarParts = lunarDtf.formatToParts(lunarDate);
-    const getLunar = type => Number(lunarParts.find(x => x.type === type).value);
-    const lunarDateInTimezone = Date.UTC(getLunar('year'), getLunar('month') - 1, getLunar('day'), 0, 0, 0);
-    
-    daysDiff = Math.round((lunarDateInTimezone - currentDateInTimezone) / (1000 * 60 * 60 * 24));
-
-    console.log('[定时任务] 订阅 "' + subscription.name + '" 到期日期: ' + expiryDate.toISOString() + ', 农历转换后午夜时间: ' + new Date(lunarDateInTimezone).toISOString() + ', 剩余天数: ' + daysDiff);
-
-    if (daysDiff < 0 && subscription.periodValue && subscription.periodUnit && subscription.autoRenew !== false) {
-      let nextLunar = lunar;
-      do {
-        nextLunar = lunarBiz.addLunarPeriod(nextLunar, subscription.periodValue, subscription.periodUnit);
-        const solar = lunarBiz.lunar2solar(nextLunar);
-        var newExpiryDate = new Date(solar.year, solar.month - 1, solar.day);
-        // 使用与前端一致的计算逻辑：基于时区日期的午夜时间
-        const newLunarDtf = new Intl.DateTimeFormat('en-US', {
-          timeZone: timezone,
-          hour12: false,
-          year: 'numeric', month: '2-digit', day: '2-digit'
-        });
-        const newLunarParts = newLunarDtf.formatToParts(newExpiryDate);
-        const getNewLunar = type => Number(newLunarParts.find(x => x.type === type).value);
-        const newLunarDateInTimezone = Date.UTC(getNewLunar('year'), getNewLunar('month') - 1, getNewLunar('day'), 0, 0, 0);
-        daysDiff = Math.round((newLunarDateInTimezone - currentDateInTimezone) / (1000 * 60 * 60 * 24));
-        console.log('[定时任务] 订阅 "' + subscription.name + '" 更新到期日期: ' + newExpiryDate.toISOString() + ', 农历转换后: ' + newLunarDateInTimezone.toISOString() + ', 剩余天数: ' + daysDiff);
-      } while (daysDiff < 0);
-
-      const updatedSubscription = { ...subscription, expiryDate: newExpiryDate.toISOString() };
-      updatedSubscriptions.push(updatedSubscription);
-      hasUpdates = true;
-
-      let reminderDays = subscription.reminderDays !== undefined ? subscription.reminderDays : 7;
-      let shouldRemindAfterRenewal = false;
-      if (reminderDays === 0) {
-        shouldRemindAfterRenewal = daysDiff === 0;
-      } else {
-        shouldRemindAfterRenewal = daysDiff >= 0 && daysDiff <= reminderDays;
-      }
-      if (shouldRemindAfterRenewal) {
-        console.log('[定时任务] 订阅 "' + subscription.name + '" 在提醒范围内，将发送通知');
-        expiringSubscriptions.push({
-          ...updatedSubscription,
-          daysRemaining: daysDiff
-        });
-      }
-      continue;
-    }
-  } else {
-    const expiryDate = new Date(subscription.expiryDate);
-    // 使用与前端一致的计算逻辑：基于时区日期的午夜时间
-    const currentDtf = new Intl.DateTimeFormat('en-US', {
-      timeZone: timezone,
-      hour12: false,
-      year: 'numeric', month: '2-digit', day: '2-digit'
-    });
-    const currentParts = currentDtf.formatToParts(currentTime);
-    const getCurrent = type => Number(currentParts.find(x => x.type === type).value);
-    const currentDateInTimezone = Date.UTC(getCurrent('year'), getCurrent('month') - 1, getCurrent('day'), 0, 0, 0);
-    
-    const expiryDtf = new Intl.DateTimeFormat('en-US', {
-      timeZone: timezone,
-      hour12: false,
-      year: 'numeric', month: '2-digit', day: '2-digit'
-    });
-    const expiryParts = expiryDtf.formatToParts(expiryDate);
-    const getExpiry = type => Number(expiryParts.find(x => x.type === type).value);
-    const expiryDateInTimezone = Date.UTC(getExpiry('year'), getExpiry('month') - 1, getExpiry('day'), 0, 0, 0);
-    
-    daysDiff = Math.round((expiryDateInTimezone - currentDateInTimezone) / (1000 * 60 * 60 * 24));
-
-    console.log('[定时任务] 订阅 "' + subscription.name + '" 到期日期: ' + expiryDate.toISOString() + ', 时区午夜时间: ' + new Date(expiryDateInTimezone).toISOString() + ', 剩余天数: ' + daysDiff);
-
-    if (daysDiff < 0 && subscription.periodValue && subscription.periodUnit && subscription.autoRenew !== false) {
-      const newExpiryDate = new Date(expiryDate);
-
-      if (subscription.periodUnit === 'day') {
-        newExpiryDate.setDate(expiryDate.getDate() + subscription.periodValue);
-      } else if (subscription.periodUnit === 'month') {
-        newExpiryDate.setMonth(expiryDate.getMonth() + subscription.periodValue);
-      } else if (subscription.periodUnit === 'year') {
-        newExpiryDate.setFullYear(expiryDate.getFullYear() + subscription.periodValue);
-      }
-
-      // 将新计算的到期日期转换为指定时区进行比较（使用午夜时间）
-      const newExpiryDtfForCompare = new Intl.DateTimeFormat('en-US', {
-        timeZone: timezone,
-        hour12: false,
-        year: 'numeric', month: '2-digit', day: '2-digit'
-      });
-      const newExpiryPartsForCompare = newExpiryDtfForCompare.formatToParts(newExpiryDate);
-      const getNewExpiryForCompare = type => Number(newExpiryPartsForCompare.find(x => x.type === type).value);
-      let newExpiryDateInTimezoneForCompare = Date.UTC(getNewExpiryForCompare('year'), getNewExpiryForCompare('month') - 1, getNewExpiryForCompare('day'), 0, 0, 0);
-      while (newExpiryDateInTimezoneForCompare < currentDateInTimezone) {
-        console.log('[定时任务] 新计算的到期日期 ' + newExpiryDate.toISOString() + ' (时区转换后: ' + newExpiryDateInTimezoneForCompare.toISOString() + ') 仍然过期，继续计算下一个周期');
-        if (subscription.periodUnit === 'day') {
-          newExpiryDate.setDate(newExpiryDate.getDate() + subscription.periodValue);
-        } else if (subscription.periodUnit === 'month') {
-          newExpiryDate.setMonth(newExpiryDate.getMonth() + subscription.periodValue);
-        } else if (subscription.periodUnit === 'year') {
-          newExpiryDate.setFullYear(newExpiryDate.getFullYear() + subscription.periodValue);
+    for (let subscription of subscriptions) {
+      try {
+        if (subscription.isActive === false || subscription.isActive === 'false') {
+          console.log('[定时任务] 订阅 "' + subscription.name + '" 已停用，跳过');
+          continue;
         }
-        // 更新时区转换后的时间用于下次比较（使用午夜时间）
-        const updatedExpiryPartsForCompare = newExpiryDtfForCompare.formatToParts(newExpiryDate);
-        const getUpdatedExpiryForCompare = type => Number(updatedExpiryPartsForCompare.find(x => x.type === type).value);
-        newExpiryDateInTimezoneForCompare = Date.UTC(getUpdatedExpiryForCompare('year'), getUpdatedExpiryForCompare('month') - 1, getUpdatedExpiryForCompare('day'), 0, 0, 0);
-      }
 
-      console.log('[定时任务] 订阅 "' + subscription.name + '" 更新到期日期: ' + newExpiryDate.toISOString());
+        let expiryDateKey = normalizeDateOnly(subscription.expiryDate);
+        let daysDiff = getDateKeyDifference(expiryDateKey, todayKey);
+        const useLunar = subscription.useLunar === true || subscription.useLunar === 'true';
+        const autoRenew = subscription.autoRenew !== false && subscription.autoRenew !== 'false';
+        const hasPeriod = hasValidPeriod(subscription.periodValue, subscription.periodUnit);
 
-      const updatedSubscription = { ...subscription, expiryDate: newExpiryDate.toISOString() };
-      updatedSubscriptions.push(updatedSubscription);
-      hasUpdates = true;
+        if (daysDiff < 0 && hasPeriod && autoRenew) {
+          let renewalCount = 0;
+          do {
+            expiryDateKey = useLunar
+              ? addLunarDateKey(expiryDateKey, subscription.periodValue, subscription.periodUnit)
+              : addGregorianDateKey(expiryDateKey, subscription.periodValue, subscription.periodUnit);
+            if (!expiryDateKey) {
+              throw new Error('无法计算新的到期日期');
+            }
+            daysDiff = getDateKeyDifference(expiryDateKey, todayKey);
+            renewalCount++;
+            if (renewalCount > 10000) {
+              throw new Error('续期次数超过安全上限');
+            }
+          } while (daysDiff < 0);
 
-      // 将新的到期日期转换为指定时区的时间，然后计算天数差（使用午夜时间）
-      const newExpiryDtf = new Intl.DateTimeFormat('en-US', {
-        timeZone: timezone,
-        hour12: false,
-        year: 'numeric', month: '2-digit', day: '2-digit'
-      });
-      const newExpiryParts = newExpiryDtf.formatToParts(newExpiryDate);
-      const getNewExpiry = type => Number(newExpiryParts.find(x => x.type === type).value);
-      const newExpiryDateInTimezone = Date.UTC(getNewExpiry('year'), getNewExpiry('month') - 1, getNewExpiry('day'), 0, 0, 0);
-      const newDaysDiff = Math.round((newExpiryDateInTimezone - currentDateInTimezone) / (1000 * 60 * 60 * 24));
-      let reminderDays = subscription.reminderDays !== undefined ? subscription.reminderDays : 7;
-      let shouldRemindAfterRenewal = false;
-      if (reminderDays === 0) {
-        shouldRemindAfterRenewal = newDaysDiff === 0;
-      } else {
-        shouldRemindAfterRenewal = newDaysDiff >= 0 && newDaysDiff <= reminderDays;
+          const updatedSubscription = { ...subscription, expiryDate: expiryDateKey };
+          updatedSubscriptions.push(updatedSubscription);
+          subscription = updatedSubscription;
+        }
+
+        const reminderDays = subscription.reminderDays !== undefined ? Number(subscription.reminderDays) : 7;
+        const shouldRemind = reminderDays === 0
+          ? daysDiff === 0
+          : daysDiff >= 0 && daysDiff <= reminderDays;
+
+        if (daysDiff < 0 && !autoRenew) {
+          console.log('[定时任务] 订阅 "' + subscription.name + '" 已过期且未启用自动续订，将发送过期通知');
+          expiringSubscriptions.push({ ...subscription, daysRemaining: daysDiff });
+        } else if (shouldRemind) {
+          console.log('[定时任务] 订阅 "' + subscription.name + '" 在提醒范围内，将发送通知');
+          expiringSubscriptions.push({ ...subscription, daysRemaining: daysDiff });
+        }
+      } catch (subscriptionError) {
+        console.error('[定时任务] 处理订阅失败，已跳过该订阅:', subscriptionError);
       }
-      if (shouldRemindAfterRenewal) {
-        console.log('[定时任务] 订阅 "' + subscription.name + '" 在提醒范围内，将发送通知');
-        expiringSubscriptions.push({
-          ...updatedSubscription,
-          daysRemaining: newDaysDiff
-        });
-      }
-      continue;
     }
-  }
 
-  const reminderDays = subscription.reminderDays !== undefined ? subscription.reminderDays : 7;
-  let shouldRemind = false;
-  if (reminderDays === 0) {
-    shouldRemind = daysDiff === 0;
-  } else {
-    shouldRemind = daysDiff >= 0 && daysDiff <= reminderDays;
-  }
-
-  if (daysDiff < 0 && subscription.autoRenew === false) {
-    console.log('[定时任务] 订阅 "' + subscription.name + '" 已过期且未启用自动续订，将发送过期通知');
-    expiringSubscriptions.push({
-      ...subscription,
-      daysRemaining: daysDiff
-    });
-  } else if (shouldRemind) {
-    console.log('[定时任务] 订阅 "' + subscription.name + '" 在提醒范围内，将发送通知');
-    expiringSubscriptions.push({
-      ...subscription,
-      daysRemaining: daysDiff
-    });
-  }
-}
-
-    if (hasUpdates) {
-      const mergedSubscriptions = subscriptions.map(sub => {
-        const updated = updatedSubscriptions.find(u => u.id === sub.id);
-        return updated || sub;
-      });
-      await env.SUBSCRIPTIONS_KV.put('subscriptions', JSON.stringify(mergedSubscriptions));
+    if (updatedSubscriptions.length > 0) {
+      await Promise.all(updatedSubscriptions.map(subscription => putSubscriptionRecord(subscription, env)));
     }
 
     if (expiringSubscriptions.length > 0) {
-      // 按到期时间排序
       expiringSubscriptions.sort((a, b) => a.daysRemaining - b.daysRemaining);
-
-      // 使用优化的格式化函数
       const commonContent = formatNotificationContent(expiringSubscriptions, config);
-
-      const title = '订阅到期提醒';
-      await sendNotificationToAllChannels(title, commonContent, config, '[定时任务]');
+      await sendNotificationToAllChannels('订阅到期提醒', commonContent, config, '[定时任务]');
     }
   } catch (error) {
     console.error('[定时任务] 检查即将到期的订阅失败:', error);
@@ -5171,6 +5393,14 @@ export default {
     if (url.pathname === '/debug') {
       try {
         const config = await getConfig(env);
+        const token = getCookieValue(request.headers.get('Cookie'), 'token');
+        const user = token ? await verifyJWT(token, config.JWT_SECRET) : null;
+        if (!user) {
+          return new Response('未授权访问', {
+            status: 401,
+            headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+          });
+        }
         const debugInfo = {
           timestamp: new Date().toISOString(), // 使用UTC时间戳
           pathname: url.pathname,
@@ -5237,10 +5467,7 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    const config = await getConfig(env);
-    const timezone = config?.TIMEZONE || 'UTC';
-    const currentTime = getCurrentTimeInTimezone(timezone);
-    console.log('[Workers] 定时任务触发 UTC:', new Date().toISOString(), timezone + ':', currentTime.toLocaleString('zh-CN', {timeZone: timezone}));
+    console.log('[Workers] 定时任务触发 UTC:', new Date().toISOString());
     await checkExpiringSubscriptions(env);
   }
 };

@@ -6,18 +6,27 @@ compatibility_flags = ["nodejs_compat"]
 [env.production]
 name = "subscription-manager"
 
+[[env.production.kv_namespaces]]
+binding = "SUBSCRIPTIONS_KV"
+id = "68cd0a820916495db5063fc1f3da702d"
+
+[env.production.triggers]
+crons = ["0 0 * * *"]
+
+[env.production.vars]
+ENVIRONMENT = "production"
+
 [env.staging]
 name = "subscription-manager-staging"
 
 # KV 命名空间配置
 [[kv_namespaces]]
 binding = "SUBSCRIPTIONS_KV"
-preview_id = "your-preview-kv-namespace-id"
-id = "889ec36676f1407692a4f7012b9c461a"
+id = "68cd0a820916495db5063fc1f3da702d"
 
-# 定时任务配置 - 每天早上8点检查
+# Cloudflare Cron 使用 UTC；北京时间每天 08:00 对应 UTC 00:00
 [triggers]
-crons = ["0 8 * * *"]
+crons = ["0 0 * * *"]
 
 # 环境变量（可选，也可以在 Cloudflare Dashboard 中设置）
 [vars]
